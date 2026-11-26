@@ -6,7 +6,23 @@ const parseViewport = str => str
     ?.filter(x => x)
     ?.map(x => x.split('=').map(x => x.trim()))
 
-export const getViewport = (doc, viewport) => {
+// A bitmap spine item is loaded as the browser's own image document, whose
+// synthetic meta (`width=device-width, minimum-scale=0.1`) has no page size,
+// and some comic converters write `width=(None, None), height=(None, None)`;
+// only a numeric width and height describe a fixed page
+const getPageSize = str => {
+    const props = Object.fromEntries(parseViewport(str) ?? [])
+    if (parseFloat(props.width) > 0 && parseFloat(props.height) > 0) return props
+}
+
+const getImageSize = async src => {
+    const img = new Image()
+    img.src = src
+    await img.decode().catch(() => {})
+    return { width: img.naturalWidth, height: img.naturalHeight }
+}
+
+export const getViewport = async (doc, viewport) => {
     // use `viewBox` for SVG
     if (doc.documentElement.localName === 'svg') {
         const [, , width, height] = doc.documentElement
@@ -15,23 +31,28 @@ export const getViewport = (doc, viewport) => {
     }
 
     // get `viewport` `meta` element
-    const meta = parseViewport(doc.querySelector('meta[name="viewport"]')
+    const meta = getPageSize(doc.querySelector('meta[name="viewport"]')
         ?.getAttribute('content'))
-    if (meta) {
-        const props = Object.fromEntries(meta)
-        // A bitmap spine item is loaded as the browser's own image document,
-        // whose synthetic meta (`width=device-width, minimum-scale=0.1`) has no
-        // page size; only a numeric width and height describe a fixed page
-        if (parseFloat(props.width) > 0 && parseFloat(props.height) > 0) return props
-    }
+    if (meta) return meta
 
     // fallback to book's viewport
-    if (typeof viewport === 'string') return parseViewport(viewport)
-    if (viewport?.width && viewport.height) return viewport
+    if (typeof viewport === 'string') {
+        const size = getPageSize(viewport)
+        if (size) return size
+    } else if (viewport?.width && viewport.height) return viewport
 
     // if no viewport (possibly with image directly in spine), get image size
     const img = doc.querySelector('img')
     if (img) return { width: img.naturalWidth, height: img.naturalHeight }
+
+    // an SVG <image> without width and height is laid out at the image's own
+    // size, which is not known yet when the document's load event fires
+    const image = doc.querySelector('svg image')
+    const src = image?.getAttribute('href') ?? image?.getAttribute('xlink:href')
+    if (src) {
+        const { width, height } = await getImageSize(src)
+        if (width > 0 && height > 0) return { width, height }
+    }
 
     // just show *something*, i guess...
     console.warn(new Error('Missing viewport properties'))
@@ -71,9 +92,39 @@ export const scrollGapToCss = (value) => {
     return Number.isFinite(n) && n >= 0 ? `${n}px` : null
 }
 
+// Where each scroll-mode page sits along the strip. Only the pages near the
+// viewport are in the DOM: one placeholder per page made every frame cost time
+// in proportion to the page count on WebKit, and a 2752-page PDF scrolled at a
+// few frames a second on iOS. The offsets are computed instead, the way a flex
+// column lays them out: a `gap` margin on both sides of every page, each page
+// after the first pulled `overlap` onto the one before it.
+export const layoutScrollPages = ({ sizes, gap, overlap }) => {
+    const starts = []
+    let pos = gap
+    for (const size of sizes) {
+        starts.push(pos)
+        pos += size + 2 * gap - overlap
+    }
+    return { starts, sizes, total: sizes.length ? pos - gap + overlap : 0 }
+}
+
+// Indices [from, to) of the pages overlapping the span [lo, hi) of the strip.
+export const findScrollPageRange = ({ starts, sizes }, lo, hi) => {
+    const first = test => {
+        let a = 0, b = starts.length
+        while (a < b) {
+            const mid = (a + b) >> 1
+            if (test(mid)) b = mid
+            else a = mid + 1
+        }
+        return a
+    }
+    return [first(i => starts[i] + sizes[i] > lo), first(i => starts[i] >= hi)]
+}
+
 // Decide which scroll-mode pages to begin loading and which to evict, given the
-// reader's current page and each page's load state. `visible` is set by the
-// IntersectionObserver (true while the page sits within the widened preload
+// reader's current page and each page's load state. `visible` is set by
+// #updateScrollWindow (true while the page sits within the widened preload
 // margin). Visible idle pages closest to the reader load first, bounded by how
 // many loads may run at once; loaded pages farthest from the reader are evicted
 // once over the in-memory cap, but a visible page is never torn out from under
@@ -117,6 +168,10 @@ export const computeScrollPinchTransform = ({
     transform: `scale(${ratio})`,
     transformOrigin: `${scrollLeft + viewportWidth / 2}px ${scrollTop + viewportHeight / 2}px`,
 })
+
+// Whether pages of `size` overflow a client box of `box`, the rounded size they
+// were fitted to: pages that fill it can add up to a fraction over it.
+const overflows = (size, box) => Math.round(size) > box
 
 // Scroll offsets to apply to the host (`overflow:auto`) after rendering a
 // paginated page. Horizontal is re-centered so the page sits in the middle of
@@ -261,17 +316,21 @@ export class FixedLayout extends HTMLElement {
     // Horizontal offset of the vertical scroll strip while the pan lock holds
     // it (see #syncScrollPanLock); null while the host scrolls on x itself.
     #lockedPanX = null
+    // Pan handed in through `panX` before there was a page to apply it to.
+    #pendingPanX = null
     #isOverflowX = false
     #isOverflowY = false
-    #preloadCache = new Map()
+    #loadingSpreads = new Map()
+    #pageTurn = null
+    #destroyed = false
+    #layoutBox = null
     #prerenderedSpreads = new Map()
     #spreadAccessTime = new Map()
     #spreadAccessTick = 0
     // Counter for the keys stale cached spreads move to on a regroup.
     #staleSpreads = 0
     #maxConcurrentPreloads = 1
-    #numPrerenderedSpreads = 1
-    #maxCachedSpreads = 2
+    #maxCachedSpreads = 3
     #overlayers = new Map()
     #pageColors = {}
     #preloadQueue = []
@@ -280,7 +339,13 @@ export class FixedLayout extends HTMLElement {
     #scrollMode = false
     #scrollHorizontal = false
     #scrollPages = []
-    #scrollObserver = null
+    // The latest navigation: a select still waiting for its page goes ahead
+    // only while it is the latest (see #select).
+    #selectToken = null
+    // Pages whose placeholder is in the DOM: the ones near the viewport, plus
+    // any still loading or loaded (detaching an iframe would unload it).
+    #scrollMounted = new Set()
+    #scrollLayout = layoutScrollPages({ sizes: [], gap: 0, overlap: 0 })
     #scrollContainer = null
     #scrollLoadGen = new Map()
     // Live rendered-canvas cap. Each PDF page canvas is sized to the on-screen
@@ -313,7 +378,7 @@ export class FixedLayout extends HTMLElement {
         const c = this.#scrollHorizontal
             ? hostRect.left + this.clientWidth / 2
             : hostRect.top + this.clientHeight / 2
-        for (const page of this.#scrollPages) {
+        for (const page of this.#scrollMounted) {
             const rect = page.el.getBoundingClientRect()
             const lo = this.#scrollHorizontal ? rect.left : rect.top
             const hi = this.#scrollHorizontal ? rect.right : rect.bottom
@@ -325,8 +390,8 @@ export class FixedLayout extends HTMLElement {
     }
     // Scroll so the captured page sits back at its pre-commit on-screen rect.
     #restorePinchAnchor(anchor) {
-        const page = this.#scrollPages.find(p => p.index === anchor.index)
-        if (!page) return
+        const page = this.#scrollPages[anchor.index]
+        if (!this.#scrollMounted.has(page)) return
         const rect = page.el.getBoundingClientRect()
         const maxTop = Math.max(0, this.scrollHeight - this.clientHeight)
         const maxLeft = Math.max(0, this.scrollWidth - this.clientWidth)
@@ -336,10 +401,11 @@ export class FixedLayout extends HTMLElement {
         else this.scrollLeft = clamp(this.scrollLeft + (rect.left - anchor.left), 0, maxLeft)
     }
     #getScrollModePageMetrics() {
+        const { starts, sizes } = this.#scrollLayout
         return this.#scrollPages.map(page => ({
             index: page.index,
-            start: this.#scrollHorizontal ? page.el.offsetLeft : page.el.offsetTop,
-            size: this.#scrollHorizontal ? page.el.offsetWidth : page.el.offsetHeight,
+            start: starts[page.index] ?? 0,
+            size: sizes[page.index] ?? 0,
         }))
     }
     #captureScrollModeAnchor() {
@@ -348,7 +414,7 @@ export class FixedLayout extends HTMLElement {
             ? this.#scrollCurrentIndex : this.#getScrollIndex()
         return captureScrollModeAnchor(
             this.#getScrollModePageMetrics(),
-            this.#scrollContentPos(),
+            this.#scrollProgression(),
             fallbackIndex,
         )
     }
@@ -366,8 +432,8 @@ export class FixedLayout extends HTMLElement {
         // exact spot the animation is already at — and #render()'s mandatory
         // initial ResizeObserver callback can land in the same tick as a page
         // turn requested right after open(), silently freezing it.
-        if (Math.abs(restoredPos - this.#scrollContentPos()) > 0.5) {
-            this.#setScrollContentPos(restoredPos)
+        if (Math.abs(restoredPos - this.#scrollProgression()) > 0.5) {
+            this.#setScrollProgression(restoredPos)
         }
         this.#scrollCurrentIndex = anchor.index
     }
@@ -379,29 +445,16 @@ export class FixedLayout extends HTMLElement {
     #scrollTotalLength() {
         return this.#scrollHorizontal ? this.scrollWidth : this.scrollHeight
     }
-    // Position of the viewport's leading edge in content coordinates (0 = the
-    // content's top/left edge). RTL horizontal scrolls into negative
-    // scrollLeft (direction: rtl container), so shift by the max offset to
-    // stay in the same coordinate space as offsetLeft page metrics.
-    #scrollContentPos() {
-        if (!this.#scrollHorizontal) return this.scrollTop
-        return this.rtl
-            ? this.scrollWidth - this.clientWidth + this.scrollLeft
-            : this.scrollLeft
-    }
-    #setScrollContentPos(pos) {
-        if (!this.#scrollHorizontal) {
-            this.scrollTop = pos
-            return
-        }
-        this.scrollLeft = this.rtl ? pos - (this.scrollWidth - this.clientWidth) : pos
-    }
-    // Distance read from the book start along the reading direction. Equals
-    // content position except for RTL horizontal, where reading starts at the
-    // right edge and progresses into negative scrollLeft.
+    // Distance read from the book start along the reading direction, the
+    // coordinate space of the page layout. RTL horizontal reading starts at
+    // the right edge and progresses into negative scrollLeft.
     #scrollProgression() {
         if (!this.#scrollHorizontal) return this.scrollTop
         return this.rtl ? -this.scrollLeft : this.scrollLeft
+    }
+    #setScrollProgression(pos) {
+        if (!this.#scrollHorizontal) this.scrollTop = pos
+        else this.scrollLeft = this.rtl ? -pos : pos
     }
     constructor() {
         super()
@@ -420,6 +473,17 @@ export class FixedLayout extends HTMLElement {
           :host {
             justify-content: safe center;
           }
+        }
+        /* A page fitted to the view is sized from clientWidth, which rounds the
+           host's width (392.73px is 393px at 2.75x), so it can overflow by a
+           sliver. A touch scrolled that sliver, one device pixel, and the page
+           jumped as a finger landed. Only an axis a page really overflows,
+           such as a zoomed page, is left scrollable. */
+        :host(:not([flow="scrolled"]):not([overflowing-x])) {
+            overflow-x: hidden;
+        }
+        :host(:not([flow="scrolled"]):not([overflowing-y])) {
+            overflow-y: hidden;
         }
         :host([flow="scrolled"]) {
             display: block;
@@ -456,54 +520,43 @@ export class FixedLayout extends HTMLElement {
         :host([lock-pan-x][flow="scrolled"]:not([scroll-direction="horizontal"])) .scroll-container {
             translate: var(--locked-pan-x, 0px) 0;
         }
+        /* Sized by #layoutScrollPages to the whole strip, but at least the
+           viewport so unzoomed pages stay centered. */
         :host([flow="scrolled"]) .scroll-container {
-            display: flex;
-            flex-direction: column;
-            align-items: center;
+            position: relative;
             min-height: 100%;
-            /* Grow to the widest (zoomed) page so the host can scroll across its
-               full width, but stay at least viewport-wide so unzoomed pages stay
-               centered. Without max-content the centered overflow is unreachable
-               (the flexbox centered-overflow scroll trap). */
-            width: max-content;
             min-width: 100%;
             background-color: var(--scroll-bg-color);
             background-opacity: var(--scroll-bg-opacity);
         }
+        /* Placed along the strip by #placeScrollPage and centered across it.
+           In Webtoon Mode each page overlaps the previous one to hide the
+           anti-aliased seam (readest#6484); later pages come later in the DOM,
+           so they paint on top. The pages are not clipped (no overflow:
+           hidden) because the clip of a box on a fractional device pixel is
+           itself anti-aliased and reopens the seam. */
         :host([flow="scrolled"]) .scroll-page {
-            position: relative;
-            flex-shrink: 0;
-            /* Scale the gap with the zoom so the committed layout matches the
-               pinch preview, whose transform scales the whole container (gaps
-               included). Without this the gap snaps back to a fixed px on
-               release and the pages shift. */
-            margin: calc(var(--scroll-page-gap, 4px) * var(--scroll-zoom, 1)) 0;
-        }
-        /* Webtoon Mode: overlap each page onto the previous one to hide the
-           anti-aliased seam (readest#6484). The pages are not clipped
-           (no overflow: hidden) because the clip of a box on a fractional
-           device pixel is itself anti-aliased and reopens the seam. */
-        :host([flow="scrolled"]) .scroll-page + .scroll-page {
-            margin-top: calc(var(--scroll-page-gap, 4px) * var(--scroll-zoom, 1) - var(--scroll-page-overlap, 0px));
+            position: absolute;
+            left: 0;
+            right: 0;
+            margin-inline: auto;
         }
         :host([flow="scrolled"]) .scroll-page iframe {
             pointer-events: none;
         }
-        :host([flow="scrolled"][scroll-direction="horizontal"]) .scroll-container {
-            flex-direction: row;
-            height: max-content;
-            min-height: 100%;
-        }
         :host([flow="scrolled"][scroll-direction="horizontal"]) .scroll-page {
-            margin: 0 calc(var(--scroll-page-gap, 4px) * var(--scroll-zoom, 1));
-        }
-        :host([flow="scrolled"][scroll-direction="horizontal"]) .scroll-page + .scroll-page {
-            margin-inline-start: calc(var(--scroll-page-gap, 4px) * var(--scroll-zoom, 1) - var(--scroll-page-overlap, 0px));
+            left: auto;
+            right: auto;
+            top: 0;
+            bottom: 0;
+            margin: auto 0;
         }`)
 
         this.#observer.observe(this)
     }
-    attributeChangedCallback(name, _, value) {
+    attributeChangedCallback(name, oldValue, value) {
+        if (oldValue === value) return
+        if (this.#pageTurn && !this.#pageTurn.committing) this.cancelPageTurn()
         switch (name) {
             case 'zoom':
                 this.#zoom = value !== 'fit-width' && value !== 'fit-page'
@@ -529,15 +582,9 @@ export class FixedLayout extends HTMLElement {
                     this.#render()
                 }
                 break
-            case 'scroll-gap': {
-                const css = scrollGapToCss(value)
-                const anchor = this.#scrollMode ? this.#captureScrollModeAnchor() : null
-                if (css === null) this.style.removeProperty('--scroll-page-gap')
-                else this.style.setProperty('--scroll-page-gap', css)
-                this.#updateScrollPageOverlap()
-                if (anchor) this.#restoreScrollModeAnchor(anchor)
+            case 'scroll-gap':
+                if (this.#scrollContainer) this.#renderScrollMode()
                 break
-            }
             case 'lock-pan-x':
                 this.#applyPanLockToFrames()
                 this.#syncScrollPanLock()
@@ -582,11 +629,44 @@ export class FixedLayout extends HTMLElement {
         if (locked) {
             this.#setLockedPanX(this.scrollLeft)
             this.scrollLeft = 0
+            this.#applyPendingPanX()
         } else {
             const x = this.#lockedPanX
             this.#clearLockedPanX()
             this.scrollLeft = x
         }
+    }
+    // Horizontal pan as a fraction of the page's horizontal overflow (0 = left
+    // edge, 1 = right edge), so the reader can store where a zoomed page was
+    // panned under the lock and restore it when the book is reopened. null when
+    // nothing overflows sideways, or in horizontal scroll flow, where x is the
+    // reading axis. Setting it before the first page renders defers it until
+    // there is one.
+    get panX() {
+        if (this.#scrollMode && this.#scrollHorizontal) return null
+        const max = this.#maxPanX()
+        if (!(max > 0)) return null
+        return (this.#lockedPanX ?? this.scrollLeft) / max
+    }
+    set panX(fraction) {
+        this.#pendingPanX = fraction
+        this.#applyPendingPanX()
+    }
+    #maxPanX() {
+        const width = this.#lockedPanX !== null
+            ? this.#scrollContainer.offsetWidth : this.scrollWidth
+        return width - this.clientWidth
+    }
+    #applyPendingPanX() {
+        if (this.#pendingPanX === null) return
+        if (this.#scrollMode ? !this.#scrollContainer?.offsetWidth : !this.#side) return
+        const fraction = this.#pendingPanX
+        this.#pendingPanX = null
+        if (this.#scrollMode && this.#scrollHorizontal) return
+        const max = this.#maxPanX()
+        if (!(max > 0)) return
+        if (this.#lockedPanX !== null) this.#setLockedPanX(fraction * max)
+        else this.scrollLeft = fraction * max
     }
     #setLockedPanX(x) {
         const max = Math.max(0, this.#scrollContainer.offsetWidth - this.clientWidth)
@@ -629,12 +709,12 @@ export class FixedLayout extends HTMLElement {
 
         if (!src) return { blank: true, element, iframe }
         return new Promise(resolve => {
-            iframe.addEventListener('load', () => {
+            iframe.addEventListener('load', async () => {
                 const doc = iframe.contentDocument
                 this.#applyPanLock(doc)
                 iframe.dataset.sectionIndex = index
                 this.dispatchEvent(new CustomEvent('load', { detail: { doc, index } }))
-                const { width, height } = getViewport(doc, this.defaultViewport)
+                const { width, height } = await getViewport(doc, this.defaultViewport)
                 resolve({
                     element, iframe,
                     width: parseFloat(width),
@@ -650,7 +730,13 @@ export class FixedLayout extends HTMLElement {
             }
         })
     }
-    #render(side = this.#side, pageTurn = false) {
+    #render(side = this.#side, pageTurn = false, preview = null,
+        scaleFactor = preview ? this.#pageTurnScaleFactor : this.#scaleFactor) {
+        if (this.#pageTurn && !preview) {
+            const box = this.getBoundingClientRect(), before = this.#pageTurn.box
+            if (box.width === before.width && box.height === before.height) return []
+            this.cancelPageTurn()
+        }
         if (this.#scrollMode) {
             this.#renderScrollMode()
             return []
@@ -661,43 +747,50 @@ export class FixedLayout extends HTMLElement {
         // by the time a page turn reaches us its frame swap has already
         // clamped the live value to 0 (#5976).
         const pannedX = this.#pannedX ?? this.scrollLeft
-        this.#pannedX = null
-        const left = this.#left ?? {}
-        const right = this.#center ?? this.#right ?? {}
+        if (!preview) this.#pannedX = null
+        const frames = preview ?? { left: this.#left, right: this.#right, center: this.#center }
+        const left = frames.left ?? {}, center = frames.center
+        const right = center ?? frames.right ?? {}
+        const shown = preview ? this.#shownFrames() : []
         const target = side === 'left' ? left : right
         const { width, height } = this.getBoundingClientRect()
+        if (!preview) this.#layoutBox = { width, height }
         // for unfolded devices with slightly taller height than width also use landscape layout
         const portrait = this.spread !== 'both' && this.spread !== 'portrait'
             && height > width * 1.2
-        this.#portrait = portrait
+        if (!preview) this.#portrait = portrait
         const blankWidth = left.width ?? right.width ?? 0
         const blankHeight = left.height ?? right.height ?? 0
+        // Fit to the client box: a page taller than the view gets a classic
+        // scrollbar, which takes its room from the border box.
+        const { clientWidth, clientHeight } = this
 
         let scale = typeof this.#zoom === 'number' && !isNaN(this.#zoom)
             ? this.#zoom
             : (this.#zoom === 'fit-width'
-                ? (portrait || this.#center
-                    ? width / (target.width ?? blankWidth)
-                    : width / ((left.width ?? blankWidth) + (right.width ?? blankWidth)))
-                : (portrait || this.#center
+                ? (portrait || center
+                    ? clientWidth / (target.width ?? blankWidth)
+                    : clientWidth / ((left.width ?? blankWidth) + (right.width ?? blankWidth)))
+                : (portrait || center
                     ? Math.min(
-                        width / (target.width ?? blankWidth),
-                        height / (target.height ?? blankHeight))
+                        clientWidth / (target.width ?? blankWidth),
+                        clientHeight / (target.height ?? blankHeight))
                     : Math.min(
-                        width / ((left.width ?? blankWidth) + (right.width ?? blankWidth)),
-                        height / Math.max(
+                        clientWidth / ((left.width ?? blankWidth) + (right.width ?? blankWidth)),
+                        clientHeight / Math.max(
                             left.height ?? blankHeight,
                             right.height ?? blankHeight)))
             ) || 1
         scale *= this.#scaleFactor
 
-        scale *= this.#scaleFactor
-        this.#totalScaleFactor = scale
+        scale *= scaleFactor
+        if (!preview) this.#totalScaleFactor = scale
 
         const renderPromises = []
         const transform = ({frame, styles}) => {
             let { element, iframe, width, height, blank, onZoom } = frame
             if (!iframe) return
+            if (shown.includes(frame)) return { width: element.clientWidth, height: element.clientHeight }
             if (onZoom) {
                 const p = onZoom({ doc: frame.iframe.contentDocument, scale, pageColors: this.#pageColors })
                 if (p?.then) {
@@ -706,11 +799,12 @@ export class FixedLayout extends HTMLElement {
                     // the rebuild, re-emit create-overlayer so listeners can
                     // re-anchor annotations against the fresh DOM.
                     const refreshed = p.then(() => this.#refreshOverlayerForFrame(frame))
+                    frame.rendered = refreshed
                     renderPromises.push(refreshed)
                 }
             }
             const iframeScale = onZoom ? scale : 1
-            const zoomedOut = this.#scaleFactor < 1.0
+            const zoomedOut = scaleFactor < 1.0
             // Centering a zoomed-out page inside its box only works for the PDF
             // path, whose iframe is natively sized to the (scaled) box. Non-PDF
             // fixed layout keeps the iframe at its native size and shrinks it
@@ -728,8 +822,14 @@ export class FixedLayout extends HTMLElement {
             Object.assign(element.style, {
                 width: `${(width ?? blankWidth) * scale}px`,
                 height: `${(height ?? blankHeight) * scale}px`,
+                // PDF.js paints opaque paper into a transparent iframe. Keep
+                // its backing opaque too, including when WebKit merges moving
+                // layers after a turn, or a cached layer edge shows as a line.
+                backgroundColor: onZoom ? this.#pageColors.background || '#ffffff' : element.style.backgroundColor,
                 flexShrink: '0',
-                display: centerInBox ? 'flex' : 'block',
+                // Preparing a portrait sibling must preserve its hidden layout state.
+                display: preview && element.style.display === 'none'
+                    ? 'none' : centerInBox ? 'flex' : 'block',
                 marginBlock: centerInBox ? undefined : 'auto',
                 alignItems: centerInBox ? 'center' : undefined,
                 justifyContent: centerInBox ? 'center' : undefined,
@@ -773,22 +873,27 @@ export class FixedLayout extends HTMLElement {
                 pageTurn,
                 lockPanX: this.hasAttribute('lock-pan-x'),
             })
-            container.scrollLeft = scrollLeft
-            container.scrollTop = scrollTop
+            if (!preview) {
+                container.scrollLeft = scrollLeft
+                container.scrollTop = scrollTop
+            }
 
+            // The page's own size, not its rounded clientWidth: two pages of a
+            // spread that fits can each round up and add up to a pixel more.
+            // A page hidden in portrait takes no room.
+            const hidden = portrait && frame !== target
             return {
-                width: element.clientWidth,
-                height: element.clientHeight,
+                width: hidden ? 0 : (width ?? blankWidth) * scale,
+                height: hidden ? 0 : (height ?? blankHeight) * scale,
                 containerWidth,
                 containerHeight,
             }
         }
-        if (this.#center) {
-            const dimensions = transform({frame: this.#center, styles: { marginInline: 'auto' }})
+        if (center) {
+            const dimensions = transform({frame: center, styles: { marginInline: 'auto' }})
             if (!dimensions) return renderPromises
             const {width, height, containerWidth, containerHeight} = dimensions
-            this.#isOverflowX = width > containerWidth
-            this.#isOverflowY = height > containerHeight
+            if (!preview) this.#setOverflow(overflows(width, containerWidth), overflows(height, containerHeight))
         } else {
             // Hide the 1px white spine seam on a two-page spread by overlapping
             // the right page onto the left by one device pixel (#4857). Always
@@ -812,16 +917,16 @@ export class FixedLayout extends HTMLElement {
             if (!leftDimensions || !rightDimensions) return renderPromises
             const {width: leftWidth, height: leftHeight, containerWidth, containerHeight} = leftDimensions
             const {width: rightWidth, height: rightHeight} = rightDimensions
-            this.#isOverflowX = leftWidth + rightWidth > containerWidth
-            this.#isOverflowY = Math.max(leftHeight, rightHeight) > containerHeight
+            if (!preview) this.#setOverflow(overflows(leftWidth + rightWidth, containerWidth),
+                overflows(Math.max(leftHeight, rightHeight), containerHeight))
         }
         // A pinch commit overrides the default re-centring above: scroll the
         // spread back to the on-screen rect it occupied in the live preview so
         // the zoom doesn't jump (matters most when the page was scrolled within
         // an overflowing zoom). See pinchEnd.
-        if (this.#pinchAnchor) {
-            const frame = this.#center ?? this.#left ?? this.#right
-            if (frame?.element) {
+        if (!preview && this.#pinchAnchor) {
+            const frame = this.#shownFrames()[0]
+            if (frame) {
                 const b = frame.element.getBoundingClientRect()
                 const maxTop = Math.max(0, this.scrollHeight - this.clientHeight)
                 const maxLeft = Math.max(0, this.scrollWidth - this.clientWidth)
@@ -830,44 +935,60 @@ export class FixedLayout extends HTMLElement {
             }
             this.#pinchAnchor = null
         }
+        if (!preview) this.#applyPendingPanX()
         return renderPromises
     }
-    async #showSpread({ left, right, center, side, spreadIndex }) {
+    async #loadSpreadFrames(index, preload = false) {
+        const key = `spread-${index}`
+        const cached = this.#prerenderedSpreads.get(key)
+        if (cached) return cached
+        if (this.#loadingSpreads.has(key)) return this.#loadingSpreads.get(key)
+        const spread = this.#spreads[index]
+        const loading = (async () => {
+            const inputs = {}
+            for (const side of spread.center ? ['center'] : ['left', 'right']) {
+                const section = spread[side]
+                inputs[side] = {
+                    index: this.book.sections.indexOf(section), src: await section?.load?.(),
+                }
+            }
+            if (this.#regroup(preload) === false) return null
+            if (this.#destroyed || this.#spreads[index] !== spread) return null
+            const frames = {}
+            for (const [side, input] of Object.entries(inputs))
+                frames[side] = await this.#createFrame({ ...input, detached: true })
+            if (this.#destroyed || this.#spreads[index] !== spread) {
+                for (const frame of Object.values(frames)) frame.element.remove()
+                return null
+            }
+            this.#prerenderedSpreads.set(key, frames)
+            this.#touchSpread(key)
+            return frames
+        })()
+        this.#loadingSpreads.set(key, loading)
+        try { return await loading }
+        finally { this.#loadingSpreads.delete(key) }
+    }
+
+    async #showSpread(index, side) {
         this.#left = null
         this.#right = null
         this.#center = null
 
-        const cacheKey = spreadIndex !== undefined ? `spread-${spreadIndex}` : null
-        const prerendered = cacheKey ? this.#prerenderedSpreads.get(cacheKey) : null
+        const frames = await this.#loadSpreadFrames(index)
+        if (!frames) return false
+        this.#touchSpread(`spread-${index}`)
+        this.#center = frames.center
+        this.#left = frames.left
+        this.#right = frames.right
 
-        if (prerendered) {
-            this.#touchSpread(cacheKey)
-            if (prerendered.center) {
-                this.#center = prerendered.center
-            } else {
-                this.#left = prerendered.left
-                this.#right = prerendered.right
-            }
-        } else {
-            if (center) {
-                this.#center = await this.#createFrame(center)
-                if (cacheKey) {
-                    this.#prerenderedSpreads.set(cacheKey, { center: this.#center })
-                    this.#touchSpread(cacheKey)
-                }
-            } else {
-                this.#left = await this.#createFrame(left)
-                this.#right = await this.#createFrame(right)
-                if (cacheKey) {
-                    this.#prerenderedSpreads.set(cacheKey, { left: this.#left, right: this.#right })
-                    this.#touchSpread(cacheKey)
-                }
-            }
-        }
+        // Scroll mode began while the page loaded (a flow switch as the book
+        // opens): its strip is the view now, and the sweep below would hide it.
+        if (this.#scrollMode) return true
 
-        this.#side = center ? 'center' : this.#left?.blank ? 'right'
+        this.#side = frames.center ? 'center' : this.#left?.blank ? 'right'
             : this.#right?.blank ? 'left' : side
-        const visibleFrames = center
+        const visibleFrames = frames.center
             ? [this.#center?.element]
             : [this.#left?.element, this.#right?.element]
 
@@ -892,30 +1013,30 @@ export class FixedLayout extends HTMLElement {
         const renderPromises = this.#render(this.#side, true)
         if (renderPromises.length) await Promise.all(renderPromises)
 
-        const showingFrames = center
+        const showingFrames = frames.center
             ? [this.#center]
             : [this.#left, this.#right]
-        for (const frame of showingFrames) {
-            if (!frame?.iframe) continue
-            const index = frame.iframe.dataset.sectionIndex != null
-                ? parseInt(frame.iframe.dataset.sectionIndex) : undefined
-            if (index != null && !this.#overlayers.has(index)) {
-                const doc = frame.iframe.contentDocument
-                if (doc) {
-                    this.dispatchEvent(new CustomEvent('create-overlayer', {
-                        detail: {
-                            doc, index,
-                            attach: overlayer => {
-                                this.#overlayers.set(index, overlayer)
-                                frame.element.append(overlayer.element)
-                                applyOverlayerViewBox(frame, overlayer)
-                            },
-                        },
-                    }))
-                }
-            }
-        }
+        for (const frame of showingFrames) this.#ensureOverlayerForFrame(frame)
+        return true
     }
+    #ensureOverlayerForFrame(frame) {
+        if (!frame?.iframe) return
+        const index = frame.iframe.dataset.sectionIndex != null
+            ? parseInt(frame.iframe.dataset.sectionIndex) : undefined
+        const doc = frame.iframe.contentDocument
+        if (index == null || !doc || this.#overlayers.has(index)) return
+        this.dispatchEvent(new CustomEvent('create-overlayer', {
+            detail: {
+                doc, index,
+                attach: overlayer => {
+                    this.#overlayers.set(index, overlayer)
+                    frame.element.append(overlayer.element)
+                    applyOverlayerViewBox(frame, overlayer)
+                },
+            },
+        }))
+    }
+
     #initScrollMode(targetIndex = 0) {
         const currentIndex = targetIndex
 
@@ -946,19 +1067,14 @@ export class FixedLayout extends HTMLElement {
             const el = document.createElement('div')
             el.className = 'scroll-page'
             el.dataset.index = i
-            this.#scrollContainer.append(el)
             return { el, index: i, section, state: 'idle', visible: false, frame: null, vpWidth: vw, vpHeight: vh }
         })
 
-        this.#renderScrollMode()
-
-        // Scroll to target position BEFORE setting up the observer
-        // so only pages near the target are observed as intersecting
-        if (currentIndex >= 0 && currentIndex < this.#scrollPages.length) {
-            this.#scrollPages[currentIndex].el.scrollIntoView(
-                this.#scrollHorizontal ? { inline: 'start', block: 'nearest' } : undefined)
+        // The first layout lands on the target page through the fallback of
+        // the scroll anchor, so only the pages around it are mounted.
+        if (currentIndex >= 0 && currentIndex < this.#scrollPages.length)
             this.#scrollCurrentIndex = currentIndex
-        }
+        this.#renderScrollMode()
         this.#syncScrollPanLock()
 
         this.addEventListener('scroll', this.#handleScrollEvent)
@@ -967,25 +1083,79 @@ export class FixedLayout extends HTMLElement {
             // (no-op) native vertical scroll cannot also fire elastic overscroll.
             this.addEventListener('wheel', this.#handleScrollWheel, { passive: false })
         }
-
-        // Set up IntersectionObserver after scroll position is established.
-        // rootMargin '200%' marks pages within ~2 viewport heights above/below as
-        // visible, giving the ~400 ms-per-page render enough lead time to finish
-        // before the page scrolls into view. The observer only flags visibility;
-        // #scheduleScrollPages decides what to actually load (nearest first,
-        // bounded concurrency) and evict.
-        this.#scrollObserver = new IntersectionObserver(entries => {
-            for (const entry of entries) {
-                const index = parseInt(entry.target.dataset.index)
-                const pageData = this.#scrollPages[index]
-                if (pageData) pageData.visible = entry.isIntersecting
+    }
+    // Mount the pages within ~2 viewports of the viewport and flag them
+    // visible, giving the ~400 ms-per-page render enough lead time to finish
+    // before a page scrolls into view; unmount the rest unless they hold a
+    // frame. #scheduleScrollPages decides what to actually load (nearest
+    // first, bounded concurrency) and evict.
+    #updateScrollWindow() {
+        const view = this.#scrollViewLength()
+        const pos = this.#scrollProgression()
+        const [from, to] = findScrollPageRange(this.#scrollLayout, pos - 2 * view, pos + 3 * view)
+        let changed = false
+        for (const page of this.#scrollMounted) {
+            if (page.index >= from && page.index < to) continue
+            if (page.visible) changed = true
+            page.visible = false
+            if (page.state !== 'loading' && page.state !== 'loaded') {
+                page.el.remove()
+                this.#scrollMounted.delete(page)
             }
-            this.#scheduleScrollPages()
-        }, { root: this, rootMargin: this.#scrollHorizontal ? '0px 200%' : '200% 0px' })
-
-        for (const page of this.#scrollPages) {
-            this.#scrollObserver.observe(page.el)
         }
+        for (let i = from; i < to; i++) {
+            const page = this.#scrollPages[i]
+            if (!page.visible) changed = true
+            page.visible = true
+            if (!this.#scrollMounted.has(page)) this.#mountScrollPage(page)
+        }
+        if (changed) this.#scheduleScrollPages()
+    }
+    // Insert in index order: a later page paints over an earlier one where
+    // they overlap, and readers of `.scroll-page` expect strip order.
+    #mountScrollPage(page) {
+        let next = null
+        for (const other of this.#scrollMounted)
+            if (other.index > page.index && (!next || other.index < next.index)) next = other
+        this.#scrollContainer.insertBefore(page.el, next?.el ?? null)
+        this.#scrollMounted.add(page)
+        this.#placeScrollPage(page)
+    }
+    #placeScrollPage(page) {
+        const scale = this.#scrollPageScale(page)
+        const start = `${this.#scrollLayout.starts[page.index]}px`
+        Object.assign(page.el.style, {
+            width: `${page.vpWidth * scale}px`,
+            height: `${page.vpHeight * scale}px`,
+        })
+        if (this.#scrollHorizontal) page.el.style.insetInlineStart = start
+        else page.el.style.top = start
+    }
+    // Scale fitting a page to the strip's cross axis.
+    #scrollPageScale(page) {
+        return this.#scrollHorizontal
+            ? (this.clientHeight / page.vpHeight) * this.#scaleFactor
+            : (this.clientWidth / page.vpWidth) * this.#scaleFactor
+    }
+    // Recompute where every page sits, size the strip, and move the mounted
+    // pages into place. The gap scales with the zoom so the committed layout
+    // matches the pinch preview, whose transform scales the whole container,
+    // gaps included.
+    #layoutScrollPages() {
+        const horizontal = this.#scrollHorizontal
+        const sizes = this.#scrollPages.map(page =>
+            (horizontal ? page.vpWidth : page.vpHeight) * this.#scrollPageScale(page))
+        const gap = parseFloat(scrollGapToCss(this.getAttribute('scroll-gap')) ?? 4)
+        this.#scrollLayout = layoutScrollPages({
+            sizes,
+            gap: gap * this.#scaleFactor,
+            overlap: computeScrollPageOverlap({ gap, devicePixelRatio: window.devicePixelRatio || 1 }),
+        })
+        const total = `${this.#scrollLayout.total}px`
+        const cross = `${(horizontal ? this.clientHeight : this.clientWidth) * this.#scaleFactor}px`
+        this.#scrollContainer.style.width = horizontal ? total : cross
+        this.#scrollContainer.style.height = horizontal ? cross : total
+        for (const page of this.#scrollMounted) this.#placeScrollPage(page)
     }
     // Load the nearest visible idle pages and evict the farthest off-screen ones,
     // honouring the concurrency and in-memory caps. Re-run whenever visibility or
@@ -1013,6 +1183,7 @@ export class FixedLayout extends HTMLElement {
         // supported in this mode: a gesture spanning two page iframes can't be
         // owned by one document — keeping the iframes interactive is the
         // trade-off for native selection.)
+        this.#updateScrollWindow()
         this.#scrolling = true
         this.#setScrollIframeInteraction(false)
         if (this.#scrollIdleTimer) clearTimeout(this.#scrollIdleTimer)
@@ -1036,7 +1207,7 @@ export class FixedLayout extends HTMLElement {
     }
     #setScrollIframeInteraction(enabled) {
         const value = enabled ? 'auto' : ''
-        for (const page of this.#scrollPages) {
+        for (const page of this.#scrollMounted) {
             if (page.frame?.iframe) {
                 page.frame.iframe.style.pointerEvents = value
             }
@@ -1050,10 +1221,6 @@ export class FixedLayout extends HTMLElement {
             ? this.#scrollCurrentIndex : this.#getScrollIndex()
         this.removeEventListener('scroll', this.#handleScrollEvent)
         this.removeEventListener('wheel', this.#handleScrollWheel)
-        if (this.#scrollObserver) {
-            this.#scrollObserver.disconnect()
-            this.#scrollObserver = null
-        }
         if (this.#scrollIdleTimer) {
             clearTimeout(this.#scrollIdleTimer)
             this.#scrollIdleTimer = null
@@ -1063,6 +1230,7 @@ export class FixedLayout extends HTMLElement {
             this.#teardownScrollPage(page)
         }
         this.#scrollPages = []
+        this.#scrollMounted.clear()
         this.#scrollLoadGen.clear()
         this.#scrollLoadingCount = 0
         this.#scrollCurrentIndex = -1
@@ -1124,12 +1292,12 @@ export class FixedLayout extends HTMLElement {
 
         if (!src) return { blank: true, element, iframe }
         return new Promise(resolve => {
-            iframe.addEventListener('load', () => {
+            iframe.addEventListener('load', async () => {
                 const doc = iframe.contentDocument
                 this.#applyPanLock(doc)
                 iframe.dataset.sectionIndex = pageData.index
                 this.dispatchEvent(new CustomEvent('load', { detail: { doc, index: pageData.index } }))
-                const { width, height } = getViewport(doc, this.defaultViewport)
+                const { width, height } = await getViewport(doc, this.defaultViewport)
                 resolve({
                     element, iframe,
                     width: parseFloat(width),
@@ -1177,12 +1345,15 @@ export class FixedLayout extends HTMLElement {
             pageData.state = 'loaded'
             const scrollAnchor = this.#captureScrollModeAnchor()
             // Update dimensions from actual page viewport
-            if (frame.width && frame.height) {
+            if (frame.width && frame.height && (frame.width !== pageData.vpWidth
+                || frame.height !== pageData.vpHeight)) {
                 pageData.vpWidth = frame.width
                 pageData.vpHeight = frame.height
+                this.#layoutScrollPages()
             }
             this.#renderScrollPage(pageData)
             this.#restoreScrollModeAnchor(scrollAnchor)
+            this.#updateScrollWindow()
 
             // Make the page interactive right away when idle so text selection
             // and taps work without first scrolling. While scrolling, leave it
@@ -1257,25 +1428,20 @@ export class FixedLayout extends HTMLElement {
         }
         pageData.frame = null
         pageData.state = 'idle'
+        if (!pageData.visible && this.#scrollMounted.delete(pageData)) pageData.el.remove()
     }
     #renderScrollMode() {
-        const { width: hostWidth, height: hostHeight } = this.getBoundingClientRect()
-        if (!(this.#scrollHorizontal ? hostHeight : hostWidth)) return
-        // Scale the inter-page gap with the zoom so the committed layout matches
-        // the pinch preview (which scales the whole container, gaps included).
-        this.style.setProperty('--scroll-zoom', String(this.#scaleFactor))
-        this.#updateScrollPageOverlap()
+        // Fit pages to the client box: a classic scrollbar along the strip takes
+        // room from the border box, and pages that fill it overflow sideways.
+        const { clientWidth: hostWidth, clientHeight: hostHeight } = this
+        if (!this.#scrollContainer || !(this.#scrollHorizontal ? hostHeight : hostWidth)) return
         // A pinch commit restores the viewport-centre anchor (both axes) so the
         // zoom lands exactly where the live preview showed it; every other
         // re-render keeps the reader's vertical position via the top anchor.
         const pinchAnchor = this.#pinchAnchor
         const scrollAnchor = pinchAnchor ? null : this.#captureScrollModeAnchor()
-        for (const page of this.#scrollPages) {
-            const scale = this.#scrollHorizontal
-                ? (hostHeight / page.vpHeight) * this.#scaleFactor
-                : (hostWidth / page.vpWidth) * this.#scaleFactor
-            page.el.style.width = `${page.vpWidth * scale}px`
-            page.el.style.height = `${page.vpHeight * scale}px`
+        this.#layoutScrollPages()
+        for (const page of this.#scrollMounted) {
             if (page.state === 'loaded' && page.frame) {
                 this.#renderScrollPage(page)
             }
@@ -1283,27 +1449,20 @@ export class FixedLayout extends HTMLElement {
         // Clamp the locked offset to the resized strip, as the browser would
         // clamp scrollLeft.
         if (this.#lockedPanX !== null) this.#setLockedPanX(this.#lockedPanX)
+        this.#applyPendingPanX()
         if (pinchAnchor) {
             this.#restorePinchAnchor(pinchAnchor)
             this.#pinchAnchor = null
         } else {
             this.#restoreScrollModeAnchor(scrollAnchor)
         }
-    }
-    #updateScrollPageOverlap() {
-        const overlap = computeScrollPageOverlap({
-            gap: parseFloat(this.getAttribute('scroll-gap')),
-            devicePixelRatio: window.devicePixelRatio || 1,
-        })
-        this.style.setProperty('--scroll-page-overlap', `${overlap}px`)
+        this.#updateScrollWindow()
     }
     #renderScrollPage(pageData) {
-        const { width: hostWidth, height: hostHeight } = this.getBoundingClientRect()
+        const { clientWidth: hostWidth, clientHeight: hostHeight } = this
         if (!(this.#scrollHorizontal ? hostHeight : hostWidth) || !pageData.frame) return
         const { vpWidth: vw, vpHeight: vh, frame } = pageData
-        const scale = this.#scrollHorizontal
-            ? (hostHeight / vh) * this.#scaleFactor
-            : (hostWidth / vw) * this.#scaleFactor
+        const scale = this.#scrollPageScale(pageData)
 
         if (frame.onZoom) {
             const p = frame.onZoom({
@@ -1311,7 +1470,13 @@ export class FixedLayout extends HTMLElement {
                 scale,
                 pageColors: this.#pageColors,
             })
-            if (p?.then) p.then(() => this.#refreshOverlayerForFrame(frame))
+            if (p?.then) {
+                // A render that finds the page already drawn returns at once,
+                // so wait on every render begun: the text layer is in place
+                // once they all settle.
+                frame.rendered = Promise.all([frame.rendered, p])
+                p.then(() => this.#refreshOverlayerForFrame(frame))
+            }
             Object.assign(frame.iframe.style, {
                 width: `${vw * scale}px`,
                 height: `${vh * scale}px`,
@@ -1331,9 +1496,6 @@ export class FixedLayout extends HTMLElement {
             width: `${vw * scale}px`,
             height: `${vh * scale}px`,
         })
-        // Update placeholder to match actual page dimensions
-        pageData.el.style.width = `${vw * scale}px`
-        pageData.el.style.height = `${vh * scale}px`
 
         const overlayer = this.#overlayers.get(pageData.index)
         if (overlayer) {
@@ -1348,28 +1510,24 @@ export class FixedLayout extends HTMLElement {
             overlayer.redraw()
         }
     }
+    // The page under the middle of the viewport, or the one after the gap
+    // the middle falls in.
     #getScrollIndex() {
         if (!this.#scrollPages.length) return -1
-        const hostRect = this.getBoundingClientRect()
-        const mid = this.#scrollHorizontal
-            ? hostRect.left + hostRect.width / 2
-            : hostRect.top + hostRect.height / 2
-        for (const page of this.#scrollPages) {
-            const rect = page.el.getBoundingClientRect()
-            const lo = this.#scrollHorizontal ? rect.left : rect.top
-            const hi = this.#scrollHorizontal ? rect.right : rect.bottom
-            if (lo <= mid && hi >= mid) return page.index
+        const mid = this.#scrollProgression() + this.#scrollViewLength() / 2
+        const [index] = findScrollPageRange(this.#scrollLayout, mid, mid)
+        return Math.min(index, this.#scrollPages.length - 1)
+    }
+    #scrollToPage(index, behavior) {
+        const start = this.#scrollLayout.starts[index] ?? 0
+        if (behavior) this.scrollTo(this.#scrollHorizontal
+            ? { left: this.rtl ? -start : start, behavior }
+            : { top: start, behavior })
+        else {
+            this.#setScrollProgression(start)
+            this.#updateScrollWindow()
         }
-        let closest = 0, minDist = Infinity
-        for (const page of this.#scrollPages) {
-            const rect = page.el.getBoundingClientRect()
-            const center = this.#scrollHorizontal
-                ? rect.left + rect.width / 2
-                : rect.top + rect.height / 2
-            const dist = Math.abs(center - mid)
-            if (dist < minDist) { minDist = dist; closest = page.index }
-        }
-        return closest
+        this.#scrollCurrentIndex = index
     }
     #reportScrollLocation() {
         const index = this.#getScrollIndex()
@@ -1422,7 +1580,7 @@ export class FixedLayout extends HTMLElement {
                 return spread
             }
             if (pageSpread === 'center') {
-                const spread = last.left || last.right ? newSpread() : last
+                const spread = last.center || last.left || last.right ? newSpread() : last
                 spread.center = section
             }
             else if (pageSpread === 'left') {
@@ -1447,12 +1605,12 @@ export class FixedLayout extends HTMLElement {
         }, [{}])
     }
     #respread(spreadMode) {
+        this.cancelPageTurn()
         if (this.#index === -1) return
         const section = this.book.sections[this.index]
         this.#spread(spreadMode)
         const { index } = this.getSpreadOf(section)
         this.#index = -1
-        this.#preloadCache.clear()
         for (const frames of this.#prerenderedSpreads.values()) {
             if (frames.center) {
                 frames.center.element?.remove()
@@ -1471,7 +1629,8 @@ export class FixedLayout extends HTMLElement {
     // marks itself `pageSpread: 'center'`. Regroup from the first spread that
     // changed; the spreads before it keep their objects and cached frames, so
     // a spread object still at its index is still current.
-    #regroup() {
+    // Returns false when it leaves the grouping alone (see keepShown).
+    #regroup(keepShown = false) {
         const old = this.#spreads
         this.#spread(this.spread)
         const same = (a, b) => a && b
@@ -1482,21 +1641,37 @@ export class FixedLayout extends HTMLElement {
             this.#spreads = old
             return
         }
-        this.#spreads = [...old.slice(0, from), ...this.#spreads.slice(from)]
-        const isRegrouped = key => Number(/^spread-(\d+)$/.exec(key)?.[1] ?? -1) >= from
-        for (const key of [...this.#preloadCache.keys()])
-            if (isRegrouped(key)) this.#preloadCache.delete(key)
-        // The spread on screen can be among the stale ones, and it has to
-        // outlive the turn that leaves it (readest#6239). So nothing is removed
-        // here: the frames move out of reach of the new indices, and the trim
-        // evicts them by age.
+        const spreads = [...old.slice(0, from), ...this.#spreads.slice(from)]
+        // A spread that survives intact (a wide page before it only shifted
+        // it) keeps its frames at its new index. A backward preload can shift
+        // the spread on screen this way, so #index follows it too.
+        const newIndexOf = index => index < from ? index
+            : spreads.findIndex((spread, i) => i >= from && same(spread, old[index]))
+        const shown = this.#index >= from ? newIndexOf(this.#index) : this.#index
+        // A preload must not split the spread on screen: no index would name
+        // the pages shown. Leave the grouping to the navigation that loads it.
+        if (keepShown && this.#index >= 0 && shown < 0) {
+            this.#spreads = old
+            return false
+        }
+        this.#spreads = spreads
+        if (shown >= 0) this.#index = shown
+        // Any other spread on screen has to outlive the turn that leaves it
+        // (readest#6239). So nothing is removed here: the frames move out of
+        // reach of the new indices, and the trim evicts them by age.
+        const moved = []
         for (const key of [...this.#prerenderedSpreads.keys()]) {
-            if (!isRegrouped(key)) continue
-            const staleKey = `stale-${++this.#staleSpreads}`
-            this.#prerenderedSpreads.set(staleKey, this.#prerenderedSpreads.get(key))
-            this.#spreadAccessTime.set(staleKey, this.#spreadAccessTime.get(key) ?? 0)
+            const index = Number(/^spread-(\d+)$/.exec(key)?.[1] ?? -1)
+            if (index < from) continue
+            moved.push([newIndexOf(index), this.#prerenderedSpreads.get(key),
+                this.#spreadAccessTime.get(key) ?? 0])
             this.#prerenderedSpreads.delete(key)
             this.#spreadAccessTime.delete(key)
+        }
+        for (const [index, frames, time] of moved) {
+            const key = index >= 0 ? `spread-${index}` : `stale-${++this.#staleSpreads}`
+            this.#prerenderedSpreads.set(key, frames)
+            this.#spreadAccessTime.set(key, time)
         }
     }
     // After a regroup, go where the page a turn aimed at now sits: the page on
@@ -1529,7 +1704,13 @@ export class FixedLayout extends HTMLElement {
     get pageColors() {
         return this.#pageColors
     }
+    // The reader assigns this on every page load; re-rendering for colors that
+    // did not change re-rendered every loaded page and rebuilt its overlayer.
     set pageColors(value) {
+        const old = this.#pageColors
+        if (old?.background === value?.background && old?.foreground === value?.foreground
+            && old?.keepImages === value?.keepImages) return
+        this.cancelPageTurn()
         this.#pageColors = value
         this.#render()
     }
@@ -1542,6 +1723,12 @@ export class FixedLayout extends HTMLElement {
     set scrollLocked(value) {
         this.#scrollLocked = value
     }
+    #setOverflow(x, y) {
+        this.#isOverflowX = x
+        this.#isOverflowY = y
+        this.toggleAttribute('overflowing-x', x)
+        this.toggleAttribute('overflowing-y', y)
+    }
     get isOverflowX() {
         return this.#isOverflowX
     }
@@ -1550,13 +1737,254 @@ export class FixedLayout extends HTMLElement {
     }
     get atStart() {
         if (this.#scrollMode) return this.#scrollProgression() <= 0
-        return this.#index <= 0
+        return this.getPageTurnKey(-1) === null
     }
     get atEnd() {
         if (this.#scrollMode)
             return this.#scrollProgression() + this.#scrollViewLength()
                 >= this.#scrollTotalLength() - 2
-        return this.#index >= this.#spreads.length - 1
+        return this.getPageTurnKey(1) === null
+    }
+    // A flat turn moves the existing iframe elements. They are never detached,
+    // copied to bitmaps, or redrawn while the finger is down.
+    #syncTurnLayout() {
+        const box = this.getBoundingClientRect()
+        if (box.width !== this.#layoutBox?.width || box.height !== this.#layoutBox?.height) this.#render()
+    }
+    async preparePageTurn(forward) {
+        if (!this.#pageTurn) this.#syncTurnLayout()
+        return !!(await this.#preparePageTurn(forward))
+    }
+    get #pageTurnScaleFactor() {
+        return this.#zoom === 'fit-page' ? Math.min(1, this.#scaleFactor) : 1
+    }
+    async #preparePageTurn(forward, turn) {
+        const key = this.getPageTurnKey(forward ? 1 : -1)
+        if (!key || this.#scrollMode || this.#destroyed) return false
+        const [indexText, explicitSide] = key.split(':')
+        return this.#prepareTurnTo(forward, Number(indexText), explicitSide, turn)
+    }
+    async #prepareTurnTo(forward, index, explicitSide, turn) {
+        // Pin the destination while it loads and draws: a preload finishing
+        // meanwhile trims the cache, and must not detach these frames.
+        if (turn) turn.index = index
+        const spread = this.#spreads[index]
+        const frames = await this.#loadSpreadFrames(index)
+        if (!frames) {
+            if (this.#destroyed) return false
+            // The load regrouped the spreads: turn to where the page it aimed
+            // at now sits, as #goToPageOf does for navigation.
+            const near = explicitSide ?? (forward !== this.rtl ? 'left' : 'right')
+            const target = this.getSpreadOf(spread.center ?? spread[near] ?? spread.left ?? spread.right)
+            if (!target) return false
+            const portrait = this.#portrait && !this.#spreads[target.index].center
+            return this.#prepareTurnTo(forward, target.index, portrait ? target.side : undefined, turn)
+        }
+        const side = explicitSide ?? (frames.center ? 'center'
+            : frames.left?.blank ? 'right' : frames.right?.blank ? 'left'
+                : forward !== this.rtl ? 'left' : 'right')
+        const scaleFactor = this.#pageTurnScaleFactor
+        await Promise.all(this.#render(side, true, frames))
+        return { index, side, frames, scaleFactor }
+    }
+    async beginPageTurn(forward) {
+        if (this.#pageTurn || this.#scrollMode) return false
+        this.#syncTurnLayout()
+        const turn = {
+            outgoing: this.#shownFrames(), incoming: [], saved: [], incomingStyles: [], progress: 0,
+            forward, ready: false, committing: false, animations: [],
+            style: { position: this.style.position, overflow: this.style.overflow }, scrollLeft: this.scrollLeft, scrollTop: this.scrollTop,
+            box: this.getBoundingClientRect(),
+        }
+        this.#pageTurn = turn
+        try {
+            const prepared = await this.#preparePageTurn(forward, turn)
+            await Promise.all(turn.outgoing.map(frame => frame.rendered))
+            if (this.#pageTurn !== turn) return false
+            if (!prepared) { this.cancelPageTurn(); return false }
+            Object.assign(turn, prepared)
+            turn.overlap = turn.outgoing.some(frame => frame.onZoom)
+                ? 2 / (window.devicePixelRatio || 1) : 0
+            const { frames, side } = prepared
+            turn.incoming = frames.center ? [frames.center]
+                : this.#portrait ? [frames[side]] : [frames.left, frames.right].filter(Boolean)
+            const width = this.clientWidth, height = this.clientHeight
+            turn.width = width
+            turn.height = height
+            const origin = this.getBoundingClientRect()
+            for (const frame of turn.outgoing) {
+                const rect = frame.element.getBoundingClientRect()
+                turn.saved.push({ frame, style: frame.element.style.cssText })
+                const x = rect.left - origin.left, y = rect.top - origin.top
+                Object.assign(frame.element.style, {
+                    position: 'absolute', left: `${x}px`, top: `${y}px`, margin: '0',
+                    clipPath: `inset(${Math.max(0, -y)}px ${Math.max(0, x + rect.width - width)}px ${Math.max(0, y + rect.height - height)}px ${Math.max(0, -x)}px)`,
+                    willChange: 'transform', transform: 'translate3d(0,0,0)',
+                })
+                frame.element.dataset.pageTurnView = 'outgoing'
+            }
+            const totalWidth = turn.incoming.reduce((sum, frame) => sum + parseFloat(frame.element.style.width), 0)
+            let x = Math.max(0, (width - totalWidth) / 2)
+            for (const frame of turn.incoming) {
+                const w = parseFloat(frame.element.style.width), h = parseFloat(frame.element.style.height)
+                turn.incomingStyles.push({ frame, style: frame.element.style.cssText })
+                const overlap = frame === frames.right && !this.#portrait
+                    ? computeSpreadSpineOverlap({ portrait: false, leftBlank: !!frames.left?.blank,
+                        rightBlank: !!frames.right?.blank, devicePixelRatio: window.devicePixelRatio || 1 }) : 0
+                const left = x + overlap, top = Math.max(0, (height - h) / 2)
+                Object.assign(frame.element.style, {
+                    position: 'absolute', left: `${left}px`, top: `${top}px`,
+                    margin: '0', display: 'block', visibility: 'visible', pointerEvents: 'none',
+                    willChange: 'transform', clipPath: `inset(${Math.max(0, -top)}px ${Math.max(0, left + w - width)}px ${Math.max(0, top + h - height)}px ${Math.max(0, -left)}px)`,
+                    zIndex: '1',
+                })
+                frame.element.dataset.pageTurnView = 'incoming'
+                x += w
+                this.#refreshOverlayerForFrame(frame)
+                this.#ensureOverlayerForFrame(frame)
+            }
+            Object.assign(this.style, { position: 'relative', overflow: 'clip' })
+            this.scrollLeft = 0
+            this.scrollTop = 0
+            turn.ready = true
+            this.movePageTurn(turn.progress)
+            return true
+        } catch (error) {
+            if (this.#pageTurn === turn) this.cancelPageTurn()
+            throw error
+        }
+    }
+    movePageTurn(progress) {
+        const turn = this.#pageTurn
+        if (!turn) return
+        turn.progress = Math.max(0, Math.min(1, progress))
+        if (!turn.ready) return
+        for (const frame of turn.outgoing)
+            frame.element.style.transform = this.#pageTurnTransform(turn, turn.progress, 0)
+        for (const frame of turn.incoming)
+            frame.element.style.transform = this.#pageTurnTransform(turn, turn.progress, -1)
+    }
+    #pageTurnTransform(turn, progress, offset) {
+        const sign = turn.forward !== this.rtl ? -1 : 1
+        // Cover fractional-pixel gaps while both surfaces are visible, tapering
+        // to zero at either endpoint so the original landing geometry is exact.
+        const overlap = offset ? Math.min(turn.overlap,
+            progress * turn.width, (1 - progress) * turn.width) : 0
+        return `translate3d(${sign * ((progress + offset) * turn.width + overlap)}px,0,0)`
+    }
+    async endPageTurn(commit, duration = 200) {
+        const turn = this.#pageTurn
+        if (!turn?.ready) { this.cancelPageTurn(); return false }
+        const from = turn.progress, target = commit ? 1 : 0
+        if (duration > 0 && from !== target) {
+            const edge = turn.overlap / turn.width
+            // Include the overlap's breakpoints: interpolating just its two
+            // endpoints would uncover the seam while the release still moves.
+            const poses = [from, ...[edge, 1 - edge]
+                .filter(p => p > Math.min(from, target) && p < Math.max(from, target))
+                .sort((a, b) => commit ? a - b : b - a), target]
+            for (const [frames, offset] of [[turn.outgoing, 0], [turn.incoming, -1]]) {
+                for (const frame of frames) {
+                    const animation = frame.element.animate(poses.map(progress => ({
+                        transform: this.#pageTurnTransform(turn, progress, offset),
+                        offset: Math.abs((progress - from) / (target - from)),
+                    })), { duration, easing: 'cubic-bezier(0.2,0,0.2,1)', fill: 'both' })
+                    turn.animations.push(animation)
+                }
+            }
+            await Promise.all(turn.animations.map(animation => animation.finished.catch(() => {})))
+        }
+        if (this.#pageTurn !== turn) return false
+        if (!commit) { this.cancelPageTurn(); return false }
+        this.movePageTurn(1)
+        for (const animation of turn.animations) animation.cancel()
+        turn.committing = true
+        // As goToSpread does: the spread being left outranks the preloads made
+        // while it was shown, so the trim keeps it for a turn back.
+        this.#touchSpread(`spread-${this.#index}`)
+        this.#index = turn.index
+        this.#side = turn.side
+        this.#left = turn.frames.left
+        this.#right = turn.frames.right
+        this.#center = turn.frames.center
+        this.#scaleFactor = turn.scaleFactor
+        this.setAttribute('scale-factor', String(turn.scaleFactor * 100))
+        this.#restorePageTurnStyles(turn)
+        const activeElements = Object.values(turn.frames).map(frame => frame.element)
+        for (const element of this.#root.children) {
+            if (!activeElements.includes(element)) Object.assign(element.style, {
+                position: 'absolute', display: 'none', visibility: 'hidden', pointerEvents: 'none',
+            })
+        }
+        for (const frame of Object.values(turn.frames)) {
+            Object.assign(frame.element.style, {
+                position: 'relative', left: '', top: '',
+                display: turn.incoming.includes(frame)
+                    ? frame.onZoom && turn.scaleFactor < 1 ? 'flex' : 'block' : 'none',
+                visibility: 'visible', pointerEvents: 'auto',
+            })
+        }
+        const first = turn.incoming.find(frame => !frame.blank)
+        this.#totalScaleFactor = parseFloat(first.element.style.width) / first.width
+        this.#setOverflow(
+            overflows(turn.incoming.reduce((sum, frame) => sum + parseFloat(frame.element.style.width), 0),
+                this.clientWidth),
+            turn.incoming.some(frame => overflows(parseFloat(frame.element.style.height), this.clientHeight)))
+        this.scrollLeft = 0
+        this.scrollTop = 0
+        this.#pageTurn = null
+        // A portrait turn shows one page of the spread; its sibling is shown
+        // later without #showSpread, so it needs its overlayer now.
+        for (const frame of Object.values(turn.frames)) this.#ensureOverlayerForFrame(frame)
+        this.#touchSpread(`spread-${turn.index}`)
+        this.#reportLocation('page')
+        this.#preloadNextSpreads()
+        return true
+    }
+    cancelPageTurn() {
+        const turn = this.#pageTurn
+        if (!turn) return
+        this.#pageTurn = null
+        for (const animation of turn.animations) animation.cancel()
+        this.#restorePageTurnStyles(turn)
+        this.scrollLeft = turn.scrollLeft
+        this.scrollTop = turn.scrollTop
+    }
+    #restorePageTurnStyles(turn) {
+        Object.assign(this.style, turn.style)
+        for (const { frame, style } of [...turn.saved, ...turn.incomingStyles]) {
+            frame.element.style.cssText = style
+            delete frame.element.dataset.pageTurnView
+        }
+    }
+
+    // Names the page next()/prev() would show, as the paginator does. A
+    // portrait view shows one side of a spread at a time, so the side is part
+    // of the key there.
+    getPageTurnKey(delta = 0) {
+        const spreads = this.#spreads
+        if (this.#scrollMode || !spreads?.[this.#index] || Math.abs(delta) > 1) return null
+        const key = (index, side) => this.#portrait && !spreads[index].center
+            ? `${index}:${side}` : `${index}`
+        if (!delta) return key(this.#index, this.#side)
+        // next() first reveals the hidden page of a portrait spread.
+        const toward = delta > 0 !== this.rtl ? 'right' : 'left'
+        const frame = toward === 'left' ? this.#left : this.#right
+        if (this.#portrait && !this.#center && this.#side !== toward && frame && !frame.blank)
+            return key(this.#index, toward)
+        const index = this.#index + delta
+        const spread = spreads[index]
+        if (!spread) return null
+        // goToSpread lands on the near side, or the only side a blank leaves.
+        const side = spread.center ? 'center' : !spread.left ? 'right' : !spread.right ? 'left'
+            : toward === 'left' ? 'right' : 'left'
+        return key(index, side)
+    }
+    // The section on screen, as the paginator names its primary view: callers
+    // pick the document they act on from getContents() by it. Without it they
+    // fell back to the first frame, the left page of a two-page spread.
+    get primaryIndex() {
+        return this.index
     }
     #reportLocation(reason) {
         this.dispatchEvent(new CustomEvent('relocate', { detail:
@@ -1572,9 +2000,18 @@ export class FixedLayout extends HTMLElement {
         }
     }
     async goToSpread(index, side, reason) {
+        this.cancelPageTurn()
         if (index < 0 || index > this.#spreads.length - 1) return
         if (index === this.#index) {
-            this.#render(side)
+            // Moving to the other page of the spread on screen (a portrait view
+            // shows one at a time): the side has to change with the page, or
+            // `index` keeps naming the page left behind, and the move is a
+            // relocation like any other.
+            const moved = side != null && side !== this.#side
+            if (moved) this.#side = side
+            const rendering = this.#render(side)
+            if (rendering?.length) await Promise.all(rendering)
+            if (moved) this.#reportLocation(reason)
             return
         }
         // The spread being left is the one the reader may still be touching: a
@@ -1587,37 +2024,9 @@ export class FixedLayout extends HTMLElement {
         if (this.#index >= 0) this.#touchSpread(`spread-${this.#index}`)
         this.#index = index
         const spread = this.#spreads[index]
-        const cacheKey = `spread-${index}`
-        const cached = this.#preloadCache.get(cacheKey)
-        if (cached && cached !== 'loading') {
-            if (cached.center) {
-                const sectionIndex = this.book.sections.indexOf(spread.center)
-                await this.#showSpread({ center: { index: sectionIndex, src: cached.center }, spreadIndex: index, side })
-            } else {
-                const indexL = this.book.sections.indexOf(spread.left)
-                const indexR = this.book.sections.indexOf(spread.right)
-                const left = { index: indexL, src: cached.left }
-                const right = { index: indexR, src: cached.right }
-                await this.#showSpread({ left, right, side, spreadIndex: index })
-            }
-        } else {
-            if (spread.center) {
-                const sectionIndex = this.book.sections.indexOf(spread.center)
-                const src = await spread.center?.load?.()
-                this.#regroup()
-                if (this.#spreads[index] !== spread) return this.#goToPageOf(spread, side, reason)
-                await this.#showSpread({ center: { index: sectionIndex, src }, spreadIndex: index, side })
-            } else {
-                const indexL = this.book.sections.indexOf(spread.left)
-                const indexR = this.book.sections.indexOf(spread.right)
-                const srcL = await spread.left?.load?.()
-                const srcR = await spread.right?.load?.()
-                this.#regroup()
-                if (this.#spreads[index] !== spread) return this.#goToPageOf(spread, side, reason)
-                const left = { index: indexL, src: srcL }
-                const right = { index: indexR, src: srcR }
-                await this.#showSpread({ left, right, side, spreadIndex: index })
-            }
+        if (!await this.#showSpread(index, side)) {
+            if (!this.#destroyed) return this.#goToPageOf(spread, side, reason)
+            return
         }
 
         this.#reportLocation(reason)
@@ -1626,98 +2035,45 @@ export class FixedLayout extends HTMLElement {
     #preloadNextSpreads() {
         this.#cleanupPreloadCache()
 
-        if (this.#numPrerenderedSpreads <= 0) return
-
-        const toPreload = []
-        const forwardPreloadCount = Math.max(1, this.#numPrerenderedSpreads - 1)
-        const backwardPreloadCount = Math.max(0, this.#numPrerenderedSpreads - forwardPreloadCount)
-        for (let distance = 1; distance <= forwardPreloadCount; distance++) {
-            const forwardIndex = this.#index + distance
-            if (forwardIndex >= 0 && forwardIndex < this.#spreads.length) {
-                toPreload.push({ index: forwardIndex, direction: 'forward', distance })
-            }
-        }
-        for (let distance = 1; distance <= backwardPreloadCount; distance++) {
-            const backwardIndex = this.#index - distance
-            if (backwardIndex >= 0 && backwardIndex < this.#spreads.length) {
-                toPreload.push({ index: backwardIndex, direction: 'backward', distance })
-            }
-        }
-        for (const { index: targetIndex, direction } of toPreload) {
+        for (const targetIndex of [this.#index + 1, this.#index - 1]) {
             const cacheKey = `spread-${targetIndex}`
             if (this.#prerenderedSpreads.has(cacheKey)) continue
             const spread = this.#spreads[targetIndex]
             if (!spread) continue
-            this.#preloadQueue.push({ targetIndex, direction, spread, cacheKey })
+            this.#preloadQueue.push({ targetIndex, spread, cacheKey })
         }
 
         this.#processPreloadQueue()
     }
 
     async #processPreloadQueue() {
+        if (this.#destroyed) return
         while (this.#preloadQueue.length > 0 && this.#activePreloads < this.#maxConcurrentPreloads) {
             const task = this.#preloadQueue.shift()
             if (!task) break
 
             const { spread, cacheKey, targetIndex } = task
+            if (this.#prerenderedSpreads.has(cacheKey)) continue
             // A page that loads wide regroups the spreads, which can leave
             // this task holding a spread that is no longer at its index.
             const isStale = () => this.#spreads[targetIndex] !== spread
-            this.#preloadCache.set(cacheKey, 'loading')
             this.#activePreloads++
             Promise.resolve().then(async () => {
                 try {
-                    if (spread.center) {
-                        const src = await spread.center?.load?.()
-                        this.#regroup()
-                        if (isStale()) return this.#preloadNextSpreads()
-                        this.#preloadCache.set(cacheKey, { center: src })
-
-                        const sectionIndex = this.book.sections.indexOf(spread.center)
-                        const frame = await this.#createFrame({ index: sectionIndex, src, detached: true })
-                        if (isStale()) return frame.element.remove()
-
-                        this.#prerenderedSpreads.set(cacheKey, { center: frame })
-                        this.#touchSpread(cacheKey)
-                        if (frame.onZoom) {
-                            const doc = frame.iframe.contentDocument
-                            frame.onZoom({ doc, scale: this.#totalScaleFactor, pageColors: this.#pageColors })
-                        }
-                    } else {
-                        const srcL = await spread.left?.load?.()
-                        const srcR = await spread.right?.load?.()
-                        this.#regroup()
-                        if (isStale()) return this.#preloadNextSpreads()
-                        this.#preloadCache.set(cacheKey, { left: srcL, right: srcR })
-
-                        const indexL = this.book.sections.indexOf(spread.left)
-                        const indexR = this.book.sections.indexOf(spread.right)
-                        const leftFrame = await this.#createFrame({ index: indexL, src: srcL, detached: true })
-                        const rightFrame = await this.#createFrame({ index: indexR, src: srcR, detached: true })
-                        if (isStale()) {
-                            leftFrame.element.remove()
-                            rightFrame.element.remove()
-                            return
-                        }
-
-                        this.#prerenderedSpreads.set(cacheKey, { left: leftFrame, right: rightFrame })
-                        this.#touchSpread(cacheKey)
-
-                        if (leftFrame.onZoom) {
-                            const docL = leftFrame.iframe.contentDocument
-                            leftFrame.onZoom({ doc: docL, scale: this.#totalScaleFactor, pageColors: this.#pageColors })
-                        }
-                        if (rightFrame.onZoom) {
-                            const docR = rightFrame.iframe.contentDocument
-                            rightFrame.onZoom({ doc: docR, scale: this.#totalScaleFactor, pageColors: this.#pageColors })
-                        }
-                    }
+                    const frames = await this.#loadSpreadFrames(targetIndex, true)
+                    if (isStale()) return this.#preloadNextSpreads()
+                    // A swipe onto this spread draws it at its own zoom.
+                    if (!frames || this.#pageTurn?.index === targetIndex) return
+                    const side = frames.center ? 'center' : frames.left?.blank ? 'right' : 'left'
+                    // Draw at the zoom a tap turn keeps; a swipe turn while
+                    // zoomed in lands at fit-page and draws again.
+                    await Promise.all(this.#render(side, false, frames, this.#scaleFactor))
                 } catch {
-                    this.#preloadCache.delete(cacheKey)
                     this.#prerenderedSpreads.delete(cacheKey)
                 } finally {
                     this.#activePreloads--
                     this.#processPreloadQueue()
+                    if (!this.#activePreloads && !this.#preloadQueue.length) this.#cleanupPreloadCache()
                 }
             })
         }
@@ -1734,7 +2090,9 @@ export class FixedLayout extends HTMLElement {
             return
         }
 
+        const pinned = new Set([`spread-${this.#index}`, `spread-${this.#pageTurn?.index}`])
         const framesByAge = Array.from(this.#prerenderedSpreads.keys())
+            .filter(key => !pinned.has(key))
             .map(key => ({
                 key,
                 accessTime: this.#spreadAccessTime.get(key) || 0,
@@ -1761,7 +2119,6 @@ export class FixedLayout extends HTMLElement {
 
                 this.#prerenderedSpreads.delete(key)
                 this.#spreadAccessTime.delete(key)
-                this.#preloadCache.delete(key)
             })
         }
     }
@@ -1805,23 +2162,60 @@ export class FixedLayout extends HTMLElement {
         // TODO
     }
     async goTo(target) {
+        const token = this.#selectToken = {}
         const resolved = await target
+        // view.select() of a CFI selects its range; of a page number (KOSync)
+        // it only goes to the page.
+        const select = resolved.select && typeof resolved.anchor === 'function'
         if (this.#scrollMode) {
             const page = this.#scrollPages[resolved.index]
-            if (page) {
-                page.el.scrollIntoView(
-                    this.#scrollHorizontal ? { inline: 'start', block: 'nearest' } : undefined)
-                this.#scrollCurrentIndex = resolved.index
-            }
-            return
+            // A selection scrolls itself into view, so a page already loaded
+            // isn't jumped back to its top first.
+            if (page && !(select && page.frame)) this.#scrollToPage(resolved.index)
+        } else {
+            const { book } = this
+            const section = book.sections[resolved.index]
+            if (!section) return
+            const { index, side } = this.getSpreadOf(section)
+            await this.goToSpread(index, side)
         }
-        const { book } = this
-        const section = book.sections[resolved.index]
-        if (!section) return
-        const { index, side } = this.getSpreadOf(section)
-        await this.goToSpread(index, side)
+        if (select) await this.#select(resolved, token)
+    }
+    // Select the target on its page, as the paginator does for view.select(),
+    // and report it as a 'selection' relocation. A scrolled page loads only as
+    // it nears the view and a PDF page renders its text layer after loading,
+    // so wait for both. Any navigation meanwhile supersedes this select.
+    async #select({ index, anchor }, token) {
+        const doc = await this.#renderedDoc(index)
+        if (!doc || token !== this.#selectToken) return
+        const range = anchor(doc)
+        const sel = doc.getSelection()
+        sel.removeAllRanges()
+        sel.addRange(range)
+        // Centre the match when it was off screen, as browser find does, and
+        // leave the view alone when it was already showing.
+        const el = range.startContainer.parentElement
+        const { scrollTop, scrollLeft } = this
+        el?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+        if (this.scrollTop !== scrollTop || this.scrollLeft !== scrollLeft)
+            el?.scrollIntoView({ block: 'center', inline: 'center' })
+        this.dispatchEvent(new CustomEvent('relocate', { detail:
+            { reason: 'selection', range: null, index, fraction: 0, size: 1 } }))
+    }
+    async #renderedDoc(index) {
+        if (!this.#scrollMode) return this.getContents().find(c => c.index === index)?.doc
+        for (let tries = 0; tries < 100; tries++) {
+            const frame = this.#scrollPages[index]?.frame
+            if (frame) {
+                await frame.rendered
+                return frame.iframe.contentDocument
+            }
+            await new Promise(resolve => setTimeout(resolve, 50))
+        }
     }
     async next(distance) {
+        this.cancelPageTurn()
+        this.#selectToken = null
         if (this.#scrollMode) {
             if (this.#scrollHorizontal) {
                 const d = distance || this.clientWidth
@@ -1835,6 +2229,8 @@ export class FixedLayout extends HTMLElement {
         if (!s) return this.goToSpread(this.#index + 1, this.rtl ? 'right' : 'left', 'page')
     }
     async prev(distance) {
+        this.cancelPageTurn()
+        this.#selectToken = null
         if (this.#scrollMode) {
             if (this.#scrollHorizontal) {
                 const d = distance || this.clientWidth
@@ -1848,22 +2244,16 @@ export class FixedLayout extends HTMLElement {
         if (!s) return this.goToSpread(this.#index - 1, this.rtl ? 'left' : 'right', 'page')
     }
     nextSection() {
+        this.#selectToken = null
         if (!this.#scrollMode) return
         const currentIndex = this.#getScrollIndex()
-        const nextIndex = Math.min(currentIndex + 1, this.#scrollPages.length - 1)
-        this.#scrollPages[nextIndex]?.el.scrollIntoView(this.#scrollHorizontal
-            ? { behavior: 'smooth', inline: 'start', block: 'nearest' }
-            : { behavior: 'smooth' })
-        this.#scrollCurrentIndex = nextIndex
+        this.#scrollToPage(Math.min(currentIndex + 1, this.#scrollPages.length - 1), 'smooth')
     }
     prevSection() {
+        this.#selectToken = null
         if (!this.#scrollMode) return
         const currentIndex = this.#getScrollIndex()
-        const prevIndex = Math.max(currentIndex - 1, 0)
-        this.#scrollPages[prevIndex]?.el.scrollIntoView(this.#scrollHorizontal
-            ? { behavior: 'smooth', inline: 'start', block: 'nearest' }
-            : { behavior: 'smooth' })
-        this.#scrollCurrentIndex = prevIndex
+        this.#scrollToPage(Math.max(currentIndex - 1, 0), 'smooth')
     }
     async pan(dx, dy) {
         if (this.#scrollMode) {
@@ -1933,14 +2323,29 @@ export class FixedLayout extends HTMLElement {
             }
             return
         }
-        const frames = this.#center
-            ? [this.#center]
-            : [this.#left, this.#right]
-        for (const frame of frames) {
-            if (!frame?.element || frame.element.style.visibility === 'hidden') continue
-            frame.element.style.transform = `scale(${ratio})`
-            frame.element.style.transformOrigin = 'center'
+        const elements = this.#shownFrames()
+            .map(frame => frame.element)
+            .filter(element => element.style.visibility !== 'hidden')
+        if (!elements.length) return
+        // Scale the shown pages as one spread around its centre, which is how
+        // the committed zoom lays them out. Scaling each page around its own
+        // centre pulled the two pages of a spread apart, and the release
+        // jumped sideways (readest#6941). Offsets ignore the transform, so the
+        // origin holds still across moves.
+        const left = Math.min(...elements.map(el => el.offsetLeft))
+        const top = Math.min(...elements.map(el => el.offsetTop))
+        const right = Math.max(...elements.map(el => el.offsetLeft + el.offsetWidth))
+        const bottom = Math.max(...elements.map(el => el.offsetTop + el.offsetHeight))
+        for (const element of elements) {
+            element.style.transform = `scale(${ratio})`
+            element.style.transformOrigin = `${(left + right) / 2 - element.offsetLeft}px ${(top + bottom) / 2 - element.offsetTop}px`
         }
+    }
+    // The paginated pages on screen. Portrait shows one page of a spread and
+    // hides the other with display: none, which has no rect to anchor on.
+    #shownFrames() {
+        const frames = this.#center ? [this.#center] : [this.#left, this.#right]
+        return frames.filter(frame => frame?.element?.offsetWidth)
     }
     pinchEnd() {
         if (this.#scrollMode) {
@@ -1959,8 +2364,8 @@ export class FixedLayout extends HTMLElement {
         // Paginated: snapshot the spread's on-screen rect from the still-scaled
         // preview so the committed zoom (#render) can scroll it back to the same
         // spot instead of re-centring and jumping.
-        const shown = this.#center ?? this.#left ?? this.#right
-        if (shown?.element) {
+        const shown = this.#shownFrames()[0]
+        if (shown) {
             const b = shown.element.getBoundingClientRect()
             this.#pinchAnchor = { top: b.top, left: b.left }
         }
@@ -2014,14 +2419,13 @@ export class FixedLayout extends HTMLElement {
         return 'width'
     }
     destroy() {
+        this.#destroyed = true
+        this.#preloadQueue = []
+        this.cancelPageTurn()
         this.#observer.unobserve(this)
         if (this.#scrollMode) {
             this.removeEventListener('scroll', this.#handleScrollEvent)
             this.removeEventListener('wheel', this.#handleScrollWheel)
-            if (this.#scrollObserver) {
-                this.#scrollObserver.disconnect()
-                this.#scrollObserver = null
-            }
             if (this.#scrollIdleTimer) {
                 clearTimeout(this.#scrollIdleTimer)
                 this.#scrollIdleTimer = null
@@ -2030,6 +2434,7 @@ export class FixedLayout extends HTMLElement {
                 this.#teardownScrollPage(page)
             }
             this.#scrollPages = []
+            this.#scrollMounted.clear()
             this.#scrollLoadGen.clear()
             this.#scrollLoadingCount = 0
             if (this.#scrollContainer) {
@@ -2046,7 +2451,6 @@ export class FixedLayout extends HTMLElement {
             }
         }
         this.#prerenderedSpreads.clear()
-        this.#preloadCache.clear()
         this.#spreadAccessTime.clear()
         this.#overlayers.clear()
     }

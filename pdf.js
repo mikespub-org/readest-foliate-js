@@ -207,11 +207,43 @@ const getFontScale = doc => {
     return fontScale > 0 ? fontScale : 1
 }
 
+// pdf.js ends every printed line with a <br>, but Blink lays a <br> out in the
+// text layer's own line flow whatever its CSS position: they stack down the
+// layer's left edge, one line each, whichever line they end. A press in the
+// margin then resolves to one of them, a spot in the text far from the pointer,
+// and a selection across lines gets boxes at the page edge that the reader
+// anchors its popup and handles to (readest #7505). Wrapped in a positioned
+// span, a <br> leaves that flow and sits at the end of its line, and it still
+// breaks the line in copied text. Measured after the text layer is laid out;
+// a rotated page keeps pdf.js's layout.
+const placeLineBreaks = container => {
+    const box = container.getBoundingClientRect()
+    if (!box.width || !box.height || Number(container.dataset.mainRotation)) return
+    const breaks = []
+    for (const br of container.querySelectorAll('br')) {
+        let line = br.previousElementSibling
+        while (line?.localName === 'br') line = line.previousElementSibling
+        const rect = line?.getBoundingClientRect()
+        const x = !rect ? box.left
+            : getComputedStyle(line).direction === 'rtl' ? rect.left : rect.right
+        breaks.push([br, (x - box.left) / box.width, ((rect?.top ?? box.top) - box.top) / box.height])
+    }
+    for (const [br, x, y] of breaks) {
+        const end = br.ownerDocument.createElement('span')
+        end.className = 'endOfLine'
+        end.style.left = `${x * 100}%`
+        end.style.top = `${y * 100}%`
+        br.replaceWith(end)
+        end.append(br)
+    }
+}
+
 let textLayerBuilderCSS = null
 let annotationLayerBuilderCSS = null
 
 // Track active render tasks per iframe document to cancel superseded renders
 const activeRenderTasks = new WeakMap()
+const pendingPageRenders = new WeakMap()
 // Generation counter per document to detect stale renders after async gaps
 const renderGenerations = new WeakMap()
 // What each document was last rendered for, so an identical re-render can be
@@ -227,11 +259,10 @@ export const setupPanningEvents = (doc) => {
     if (!container) return
 
     let isPanning = false
-    let startX = 0
-    let startY = 0
-    let scrollLeft = 0
-    let scrollTop = 0
+    let lastX = 0
+    let lastY = 0
     let scrollParent = null
+    let isPointerSelecting = false
 
     const findScrollableParent = (element) => {
         let current = element
@@ -268,32 +299,42 @@ export const setupPanningEvents = (doc) => {
 
         if (!hasTextUnderneath && !hasTextSelection) {
             isPanning = true
-            startX = e.screenX
-            startY = e.screenY
+            lastX = e.screenX
+            lastY = e.screenY
 
             const iframe = doc.defaultView?.frameElement
             if (iframe) {
                 scrollParent = findScrollableParent(iframe)
-                if (scrollParent === window) {
-                    scrollLeft = window.scrollX || window.pageXOffset
-                    scrollTop = window.scrollY || window.pageYOffset
-                } else {
-                    scrollLeft = scrollParent.scrollLeft
-                    scrollTop = scrollParent.scrollTop
-                }
+                // The page is drawn a frame behind the pointer, so a quick drag
+                // near its edge can run past it for a moment; keep the pointer
+                // until the drag ends (readest #7009).
+                container.setPointerCapture(e.pointerId)
                 container.style.cursor = 'grabbing'
             }
         } else {
+            isPointerSelecting = true
             container.classList.add('selecting')
         }
     }
+
+    // The browser still runs a panning drag's default action, which selects
+    // text from where the drag started (readest #6959). A page with nothing
+    // to scroll doesn't pan, so a drag there still selects.
+    doc.addEventListener('selectstart', (e) => {
+        if (isPanning && scrollParent && scrollParent !== window) e.preventDefault()
+    })
 
     container.onpointermove = (e) => {
         if (isPanning && scrollParent) {
             e.preventDefault()
 
-            const dx = e.screenX - startX
-            const dy = e.screenY - startY
+            // Move by the pointer's step, not by its distance from the start
+            // of the drag, so a drag past the end of the document pans back as
+            // soon as it turns (readest #7009).
+            const dx = e.screenX - lastX
+            const dy = e.screenY - lastY
+            lastX = e.screenX
+            lastY = e.screenY
             // Panning a zoomed page is a script write, not native scrolling, so
             // `touch-action` cannot constrain it. The renderer mirrors the
             // horizontal pan lock onto this document's root element (#5976);
@@ -302,13 +343,58 @@ export const setupPanningEvents = (doc) => {
             const lockX = doc.documentElement.style.touchAction === 'pan-y'
 
             if (scrollParent === window) {
-                window.scrollTo(lockX ? window.scrollX : scrollLeft - dx, scrollTop - dy)
+                window.scrollBy(lockX ? 0 : -dx, -dy)
             } else {
-                if (!lockX) scrollParent.scrollLeft = scrollLeft - dx
-                scrollParent.scrollTop = scrollTop - dy
+                if (!lockX) scrollParent.scrollLeft -= dx
+                scrollParent.scrollTop -= dy
             }
         }
     }
+
+    // A selection point in a gap between text spans hit-tests the bare text
+    // layer and snaps to the end of the page. `selecting` spreads
+    // `.endOfContent` over the gaps, and it is moved right next to the end of
+    // the selection that is moving, so a point on it holds the selection where
+    // it is (pdf.js's text_layer_builder does the same). Keep this for as long
+    // as there is a selection, not just while a pointer is down on the layer:
+    // Android drags its native selection handles without sending any pointer
+    // event to the page, and Chromium 148+ only spares mouse drags the jump.
+    let prevRange = null
+    const syncSelecting = () => {
+        const selection = doc.getSelection()
+        const active = isPointerSelecting || (!!selection && !selection.isCollapsed)
+        container.classList.toggle('selecting', active)
+        const end = container.querySelector('.endOfContent')
+        if (!end) return
+        if (!active || !selection?.rangeCount) {
+            prevRange = null
+            end.style.userSelect = ''
+            if (container.lastChild !== end) container.append(end)
+            return
+        }
+        const range = selection.getRangeAt(0)
+        const modifyStart = prevRange
+            && (range.compareBoundaryPoints(Range.END_TO_END, prevRange) === 0
+                || range.compareBoundaryPoints(Range.START_TO_END, prevRange) === 0)
+        let anchor = modifyStart ? range.startContainer : range.endContainer
+        if (anchor.nodeType === Node.TEXT_NODE) anchor = anchor.parentNode
+        // An end at the very start of a node belongs to the text before it.
+        if (!modifyStart && range.endOffset === 0) {
+            do {
+                while (anchor && anchor !== container && !anchor.previousSibling)
+                    anchor = anchor.parentNode
+                anchor = anchor === container ? null : anchor?.previousSibling
+            } while (anchor && !anchor.childNodes.length)
+        }
+        if (!anchor || anchor === end || anchor === container || !container.contains(anchor)) return
+        prevRange = range.cloneRange()
+        end.setAttribute('cfi-inert', '')
+        end.style.userSelect = 'text'
+        // Moving it is a DOM mutation of its own; skip one that changes nothing.
+        if (modifyStart ? end.nextSibling === anchor : end.previousSibling === anchor) return
+        anchor.parentNode.insertBefore(end, modifyStart ? anchor : anchor.nextSibling)
+    }
+    doc.addEventListener('selectionchange', syncSelecting)
 
     container.onpointerup = () => {
         if (isPanning) {
@@ -316,11 +402,13 @@ export const setupPanningEvents = (doc) => {
             scrollParent = null
             container.style.cursor = 'grab'
         } else {
-            container.classList.remove('selecting')
+            isPointerSelecting = false
+            syncSelecting()
         }
     }
 
-    container.onpointerleave = () => {
+    // Also ends a pan the browser takes over or cancels.
+    container.onlostpointercapture = () => {
         if (isPanning) {
             isPanning = false
             scrollParent = null
@@ -386,6 +474,372 @@ const getRenderDpr = (page, zoom) => {
     return Math.max(1, dpr)
 }
 
+// The part of the page on screen, in the page document's CSS px, or null: the
+// frame's box clipped by the window and by every ancestor that clips overflow
+// (the fixed-layout host scrolls a zoomed page). Preloaded spreads are hidden.
+const CLIPS = ['auto', 'scroll', 'hidden', 'clip']
+const getVisibleRect = doc => {
+    const frame = doc.defaultView?.frameElement
+    const win = frame?.ownerDocument.defaultView
+    if (!win || win.getComputedStyle(frame).visibility === 'hidden') return null
+    const box = frame.getBoundingClientRect()
+    // Mid-pinch the frame is scaled by a transform; the re-render comes next.
+    if (Math.abs(box.width - frame.offsetWidth) > 1) return null
+    // innerWidth/innerHeight are rounded to whole CSS px; at a fractional dpr
+    // (1080 px / 2.75) that would leave a coarse strip at the screen edge.
+    const vv = win.visualViewport
+    let [left, top, right, bottom] = [Math.max(0, box.left), Math.max(0, box.top),
+        Math.min(vv?.width ?? win.innerWidth, box.right),
+        Math.min(vv?.height ?? win.innerHeight, box.bottom)]
+    for (let el = frame.parentElement ?? frame.parentNode?.host; el;
+        el = el.parentElement ?? el.parentNode?.host) {
+        const { overflowX, overflowY } = win.getComputedStyle(el)
+        const r = el.getBoundingClientRect()
+        if (CLIPS.includes(overflowX)) [left, right] = [Math.max(left, r.left), Math.min(right, r.right)]
+        if (CLIPS.includes(overflowY)) [top, bottom] = [Math.max(top, r.top), Math.min(bottom, r.bottom)]
+    }
+    if (right <= left || bottom <= top) return null
+    return { box, left, top, right, bottom }
+}
+
+// The full-page bitmap is held to the mobile memory budget, so it is coarser
+// than the screen on a phone (dpr 3, clamped to 2) or a tablet (over the pixel
+// budget), more so the further the reader zooms in (readest #7100). Each page
+// also gets a "detail" canvas over just the part that is on screen, drawn at
+// the full device pixel ratio, like the pdf.js viewer's detail view. Its size
+// is bounded by the screen, whatever the zoom, and it is dropped once the page
+// leaves the screen. Documents are held weakly: once a reader closes, nothing
+// renders or scrolls to prune them, and each still holds its page's bitmap.
+const detailDocs = new Set()
+const detailSources = new WeakMap()
+const details = new WeakMap()
+const scrollWatched = new WeakSet()
+let detailTimer = null
+const isPageTurning = doc => doc.defaultView?.frameElement?.parentElement
+    ?.hasAttribute('data-page-turn-view')
+
+// Readest blends PDF canvases into the theme (`mix-blend-mode`), which would
+// let the coarse page show through the detail, so the page is cut away under it.
+const clipBase = (doc, hole) => {
+    const base = doc.querySelector('#canvas canvas')
+    if (!base) return
+    if (!hole) return base.style.removeProperty('clip-path')
+    const [l, t, r, b] = hole.map(v => `${v}px`)
+    base.style.clipPath = `polygon(evenodd, 0 0, 100% 0, 100% 100%, 0 100%, 0 0, ${l} ${t}, ${r} ${t}, ${r} ${b}, ${l} ${b}, ${l} ${t})`
+}
+
+const dropDetail = doc => {
+    const detail = details.get(doc)
+    if (!detail) return
+    detail.task?.cancel()
+    detail.canvas.remove()
+    detail.canvas.width = detail.canvas.height = 0
+    details.delete(doc)
+    clipBase(doc, null)
+}
+
+const updateDetail = async doc => {
+    // A retained turn moves the existing canvases. Re-cropping the detail to
+    // the moving viewport cuts a new edge into the page and exposes a seam.
+    if (isPageTurning(doc)) return
+    const source = detailSources.get(doc)
+    // Where the page bitmap already matches the screen, there is nothing to add.
+    const visible = source?.renderDpr < devicePixelRatio && getVisibleRect(doc)
+    if (!visible) return dropDetail(doc)
+    const { page, zoom, renderDpr, colorMatrix, imageRects } = source
+    const dpr = devicePixelRatio
+    // Whole device pixels on screen, so the bitmap maps 1:1 onto them.
+    const { box } = visible
+    const x0 = Math.floor(visible.left * dpr), x1 = Math.ceil(visible.right * dpr)
+    const y0 = Math.floor(visible.top * dpr), y1 = Math.ceil(visible.bottom * dpr)
+    const key = [x0, y0, x1, y1, box.left, box.top].join()
+    const old = details.get(doc)
+    if (old?.key === key && old.source === source) return
+    dropDetail(doc)
+
+    const left = x0 / dpr - box.left, top = y0 / dpr - box.top
+    const canvas = document.createElement('canvas')
+    canvas.width = x1 - x0
+    canvas.height = y1 - y0
+    Object.assign(canvas.style, {
+        position: 'absolute',
+        left: `${left}px`,
+        top: `${top}px`,
+        width: `${canvas.width / dpr}px`,
+        height: `${canvas.height / dpr}px`,
+        pointerEvents: 'none',
+    })
+    const viewport = page.getViewport({ scale: zoom * dpr,
+        offsetX: -left * dpr, offsetY: -top * dpr })
+    const task = page.render({ canvasContext: canvas.getContext('2d'), viewport })
+    const detail = { key, source, canvas, task }
+    details.set(doc, detail)
+    try {
+        await task.promise
+    } catch {
+        if (details.get(doc) === detail) details.delete(doc)
+        canvas.width = canvas.height = 0
+        return
+    }
+    if (details.get(doc) !== detail) return
+    if (isPageTurning(doc)) return dropDetail(doc)
+    detail.task = null
+    if (colorMatrix) {
+        const k = dpr / renderDpr
+        applyPageColors(canvas, colorMatrix, imageRects.map(([a, b, c, d]) =>
+            [a * k - left * dpr, b * k - top * dpr, c * k - left * dpr, d * k - top * dpr]))
+    }
+    doc.querySelector('#canvas')?.append(canvas)
+    clipBase(doc, [left, top, left + canvas.width / dpr, top + canvas.height / dpr])
+}
+
+const updateDetails = () => {
+    detailTimer = null
+    for (const ref of detailDocs) {
+        const doc = ref.deref()
+        if (doc?.defaultView) updateDetail(doc)
+        else detailDocs.delete(ref)
+    }
+}
+
+const scheduleDetails = () => {
+    clearTimeout(detailTimer)
+    detailTimer = setTimeout(updateDetails, 150)
+}
+
+const setDetailSource = (doc, source) => {
+    dropDetail(doc)
+    const frame = doc.defaultView?.frameElement
+    if (!detailSources.has(doc)) {
+        const ref = new WeakRef(doc)
+        detailDocs.add(ref)
+        // Keep a ready detail fixed during the gesture, cancel pending work,
+        // and refresh after either landing or cancellation without a scroll.
+        if (frame?.parentElement) new MutationObserver(() => {
+            const doc = ref.deref()
+            if (!doc) return
+            if (isPageTurning(doc)) {
+                if (details.get(doc)?.task) dropDetail(doc)
+            } else scheduleDetails()
+        }).observe(frame.parentElement, {
+            attributes: true, attributeFilter: ['data-page-turn-view'],
+        })
+    }
+    detailSources.set(doc, source)
+    // Follow the reader panning or scrolling a zoomed page.
+    for (let el = frame?.parentElement ?? frame?.parentNode?.host; el;
+        el = el.parentElement ?? el.parentNode?.host) {
+        if (scrollWatched.has(el)) continue
+        scrollWatched.add(el)
+        el.addEventListener('scroll', scheduleDetails, { passive: true })
+    }
+    scheduleDetails()
+}
+
+// Rec. 709 luma weights
+const LUMA = [0.2126, 0.7152, 0.0722]
+
+const parseHexColor = color => {
+    const hex = /^#([\da-f]{3}|[\da-f]{6})$/i.exec(color ?? '')?.[1]
+    if (!hex) return null
+    const full = hex.length === 3 ? [...hex].map(c => c + c).join('') : hex
+    return [0, 2, 4].map(i => parseInt(full.slice(i, i + 2), 16) / 255)
+}
+
+// pdf.js's own `pageColors` filter decodes the page to linear light and then
+// posterizes it into six flat tones, which crushes photos and shading
+// (readest #6548). Instead, map each pixel's luma linearly onto the
+// foreground -> background ramp and keep its chroma (its offset from gray):
+// text and paper take the theme, shading stays smooth, and a blue link stays
+// blue. Both steps are linear in RGB, so the mapping is one feColorMatrix.
+export const getPageColorMatrix = ({ foreground, background } = {}) => {
+    const fg = parseHexColor(foreground)
+    const bg = parseHexColor(background)
+    if (!fg || !bg) return null
+    if (fg.every(v => v === 0) && bg.every(v => v === 1)) return null
+    return [0, 1, 2].flatMap(i => [
+        ...LUMA.map((w, j) => (i === j ? 1 : 0) + (bg[i] - fg[i] - 1) * w), 0, fg[i],
+    ]).concat([0, 0, 0, 1, 0])
+}
+
+const pageColorFilters = new Map()
+const getPageColorFilter = matrix => {
+    const values = matrix.join(' ')
+    let id = pageColorFilters.get(values)
+    if (!id) {
+        // The filter has to live in the document the canvas is created in.
+        id = `foliate-pdf-page-colors-${pageColorFilters.size}`
+        const div = document.createElement('div')
+        div.style.cssText = 'position:absolute;width:0;height:0;visibility:hidden;contain:strict'
+        div.innerHTML = `<svg width="0" height="0"><filter id="${id}"
+            color-interpolation-filters="sRGB"><feColorMatrix type="matrix"
+            values="${values}"/></filter></svg>`
+        document.body.append(div)
+        pageColorFilters.set(values, id)
+    }
+    return `url(#${id})`
+}
+
+const multiply = ([a, b, c, d, e, f], [a2, b2, c2, d2, e2, f2]) => [
+    a * a2 + c * b2, b * a2 + d * b2,
+    a * c2 + c * d2, b * c2 + d * d2,
+    a * e2 + c * f2 + e, b * e2 + d * f2 + f,
+]
+
+// The device-space boxes of the raster images a page paints, found by replaying
+// the transforms of its operator list the way pdf.js's CanvasGraphics applies
+// them. Image masks are left out: they are filled with the current color, like
+// text, and get themed with it.
+const getImageRects = ({ fnArray, argsArray }, baseTransform) => {
+    const { OPS } = pdfjsLib
+    const rects = []
+    const stack = []
+    let ctm = baseTransform
+    for (let i = 0; i < fnArray.length; i++) {
+        const args = argsArray[i]
+        switch (fnArray[i]) {
+            case OPS.save:
+            case OPS.beginGroup:
+                stack.push(ctm)
+                break
+            case OPS.restore:
+            case OPS.endGroup:
+            case OPS.paintFormXObjectEnd:
+            case OPS.endAnnotation:
+                ctm = stack.pop() ?? ctm
+                break
+            case OPS.transform:
+                ctm = multiply(ctm, args)
+                break
+            case OPS.paintFormXObjectBegin:
+                stack.push(ctm)
+                if (args[0]) ctm = multiply(ctm, args[0])
+                break
+            case OPS.beginAnnotation:
+                stack.push(ctm)
+                ctm = multiply(multiply(baseTransform, args[2]), args[3])
+                break
+            case OPS.paintImageXObject:
+            case OPS.paintInlineImageXObject: {
+                // images are painted into the unit square
+                const [a, b, c, d, e, f] = ctm
+                const xs = [e, a + e, c + e, a + c + e]
+                const ys = [f, b + f, d + f, b + d + f]
+                rects.push([Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)])
+            }
+        }
+    }
+    return rects
+}
+
+// An image covering this much of the page is a scan of it: theme it like a
+// page, or a scanned book would stay white in a dark theme.
+const MAX_KEPT_IMAGE_COVERAGE = 0.5
+
+const getKeptImageRects = (imageRects, width, height) => imageRects.filter(([x0, y0, x1, y1]) =>
+    (x1 - x0) * (y1 - y0) < width * height * MAX_KEPT_IMAGE_COVERAGE)
+
+// Images that meet edge to edge, such as a scan stored as a stack of strips,
+// are joined into one: rounded inward one by one, the pixel row or column
+// where two of them meet would be themed as if it were paper.
+const joinAdjacentRects = rects => {
+    const near = (a, b) => Math.abs(a - b) < 0.5
+    const join = (a, b) => {
+        if (near(a[0], b[0]) && near(a[2], b[2]) && a[1] <= b[3] + 0.5 && b[1] <= a[3] + 0.5)
+            return [Math.max(a[0], b[0]), Math.min(a[1], b[1]), Math.min(a[2], b[2]), Math.max(a[3], b[3])]
+        if (near(a[1], b[1]) && near(a[3], b[3]) && a[0] <= b[2] + 0.5 && b[0] <= a[2] + 0.5)
+            return [Math.min(a[0], b[0]), Math.max(a[1], b[1]), Math.max(a[2], b[2]), Math.min(a[3], b[3])]
+        return null
+    }
+    const joined = [...rects]
+    for (let i = 0; i < joined.length; i++) {
+        for (let j = 0; j < joined.length; j++) {
+            const rect = i !== j && join(joined[i], joined[j])
+            if (!rect) continue
+            joined[i] = rect
+            joined.splice(j, 1)
+            // Compare the joined rect with every other one again.
+            i = -1
+            break
+        }
+    }
+    return joined
+}
+
+// The parts of pixel rect `r` outside pixel rect `c`.
+const subtractRect = (r, c) => {
+    const [x0, y0, x1, y1] = r
+    if (c[0] >= x1 || c[2] <= x0 || c[1] >= y1 || c[3] <= y0) return [r]
+    const top = Math.max(y0, c[1])
+    const bottom = Math.min(y1, c[3])
+    return [
+        [x0, y0, x1, top],
+        [x0, bottom, x1, y1],
+        [x0, top, Math.max(x0, c[0]), bottom],
+        [Math.min(x1, c[2]), top, x1, bottom],
+    ].filter(([a, b, e, f]) => e > a && f > b)
+}
+
+// Theme the canvas, except where `imageRects` (canvas pixels) say images are.
+const applyPageColors = (canvas, matrix, imageRects) => {
+    const { width, height } = canvas
+    // Round inward: an edge pixel the image only partly covers is blended with
+    // the paper, and keeping it would outline the image in the paper color.
+    const toPixels = ([x0, y0, x1, y1]) => [Math.max(0, Math.ceil(x0)), Math.max(0, Math.ceil(y0)),
+        Math.min(width, Math.floor(x1)), Math.min(height, Math.floor(y1))]
+    const isEmpty = ([x0, y0, x1, y1]) => x1 <= x0 || y1 <= y0
+    const joined = joinAdjacentRects(imageRects).map(toPixels).filter(rect => !isEmpty(rect))
+    // A joined picture spans only the extent its strips share, so what a strip
+    // covers beyond it, such as an edge column, is kept on its own.
+    const rest = imageRects.map(toPixels).flatMap(rect =>
+        joined.reduce((parts, j) => parts.flatMap(part => subtractRect(part, j)), [rect]))
+    const kept = [...joined, ...rest].filter(rect => !isEmpty(rect))
+        .map(([x, y, x1, y1]) => {
+            const w = x1 - x
+            const h = y1 - y
+            const copy = document.createElement('canvas')
+            copy.width = w
+            copy.height = h
+            copy.getContext('2d').drawImage(canvas, x, y, w, h, 0, 0, w, h)
+            return { copy, x, y }
+        })
+    const ctx = canvas.getContext('2d')
+    ctx.save()
+    ctx.setTransform(1, 0, 0, 1, 0, 0)
+    ctx.filter = getPageColorFilter(matrix)
+    ctx.drawImage(canvas, 0, 0)
+    ctx.filter = 'none'
+    for (const { copy, x, y } of kept) {
+        ctx.drawImage(copy, x, y)
+        copy.width = copy.height = 0
+    }
+    ctx.restore()
+}
+
+// Render one region of a page on its own, without page colors.
+const renderRegion = async (page, scale, [x0, y0, x1, y1]) => {
+    const x = Math.floor(x0)
+    const y = Math.floor(y0)
+    const canvas = document.createElement('canvas')
+    canvas.width = Math.ceil(x1) - x
+    canvas.height = Math.ceil(y1) - y
+    const viewport = page.getViewport({ scale, offsetX: -x, offsetY: -y })
+    try {
+        await page.render({ canvasContext: canvas.getContext('2d'), viewport }).promise
+        return await new Promise(resolve => canvas.toBlob(resolve))
+    } finally {
+        canvas.width = canvas.height = 0
+    }
+}
+
+// The operator list pdf.js is rendering for `renderTask`. PDFPageProxy keeps no
+// public handle on it, but it stays reachable through the page's intent states.
+const getRenderOperatorList = (page, renderTask) => {
+    for (const { renderTasks, operatorList } of page._intentStates?.values() ?? [])
+        for (const task of renderTasks ?? [])
+            if (task.task === renderTask) return operatorList
+}
+
 const render = async (page, doc, zoom, pageColors) => {
     if (!doc) return
 
@@ -397,9 +851,10 @@ const render = async (page, doc, zoom, pageColors) => {
     // second pass kills the ranges TTS just built (readest #6071). Skip the work
     // when nothing that affects the output has changed.
     const signature = [zoom, pageColors?.background, pageColors?.foreground,
-        getFontScale(doc)].join('|')
+        pageColors?.keepImages, getFontScale(doc)].join('|')
     const rendered = renderedFor.get(doc)
-    if (rendered?.page === page && rendered.signature === signature) return
+    // A page turn or resize can bring the page on screen without changing it.
+    if (rendered?.page === page && rendered.signature === signature) return scheduleDetails()
 
     // Increment generation to invalidate any in-progress render for this doc
     const generation = (renderGenerations.get(doc) || 0) + 1
@@ -442,18 +897,30 @@ const render = async (page, doc, zoom, pageColors) => {
     // the canvas must be in the `PDFDocument`'s `ownerDocument`
     // (`globalThis.document` by default); that's where the fonts are loaded
     const canvas = document.createElement('canvas')
-    canvas.height = renderViewport.height
-    canvas.width = renderViewport.width
-    // The CSS box is the un-truncated display size, so the (integer-truncated)
-    // over-sampled bitmap is scaled by the browser to fill the page box exactly.
-    // Pinning the box to the display viewport (rather than letting the truncated
-    // bitmap drive layout) also keeps the left page flush to the spine of a
-    // two-page spread instead of exposing a one-pixel white seam (#4587).
-    canvas.style.width = `${displayViewport.width}px`
-    canvas.style.height = `${displayViewport.height}px`
+    // The CSS box must cover the whole page box, so the left page of a two-page
+    // spread stays flush to the spine instead of exposing a one-pixel white seam
+    // (#4587). At the full device pixel ratio the bitmap is rounded UP to whole
+    // device pixels and the box sized to match, so it maps 1:1 onto the screen:
+    // a box a fraction of a pixel off the bitmap makes the browser resample it,
+    // which blurs glyph edges at Windows scales such as 125% and 150% (readest
+    // #6928). A clamped render dpr can't map 1:1, so its integer-truncated bitmap
+    // is scaled to the un-truncated display size.
+    if (renderDpr === devicePixelRatio) {
+        canvas.width = Math.ceil(renderViewport.width - 1e-3)
+        canvas.height = Math.ceil(renderViewport.height - 1e-3)
+        canvas.style.width = `${canvas.width / renderDpr}px`
+        canvas.style.height = `${canvas.height / renderDpr}px`
+    } else {
+        canvas.width = renderViewport.width
+        canvas.height = renderViewport.height
+        canvas.style.width = `${displayViewport.width}px`
+        canvas.style.height = `${displayViewport.height}px`
+    }
     const canvasContext = canvas.getContext('2d')
-    const renderTask = page.render({ canvasContext, viewport: renderViewport, pageColors })
+    const renderTask = page.render({ canvasContext, viewport: renderViewport })
     activeRenderTasks.set(doc, renderTask)
+    const colorMatrix = pageColors && getPageColorMatrix(pageColors)
+    const operatorList = getRenderOperatorList(page, renderTask)
 
     try {
         await renderTask.promise
@@ -468,6 +935,11 @@ const render = async (page, doc, zoom, pageColors) => {
             activeRenderTasks.delete(doc)
         }
     }
+
+    const imageRects = operatorList ? getImageRects(operatorList, renderViewport.transform) : []
+    const keptImageRects = colorMatrix && pageColors.keepImages
+        ? getKeptImageRects(imageRects, canvas.width, canvas.height) : []
+    if (colorMatrix) applyPageColors(canvas, colorMatrix, keptImageRects)
 
     // Bail out if a newer render has started or iframe was removed
     if (renderGenerations.get(doc) !== generation || !doc.defaultView) {
@@ -492,6 +964,17 @@ const render = async (page, doc, zoom, pageColors) => {
         oldCanvas.height = 0
     }
     canvasElement.replaceChildren(doc.adoptNode(canvas))
+    setDetailSource(doc, { page, zoom, renderDpr, colorMatrix, imageRects: keptImageRects })
+
+    // The page is one canvas under a text layer that covers all of it, so
+    // nothing marks where its images are. Let the reader find the one under a
+    // point and render it on its own to copy or save (readest #6558).
+    doc.getImageAt = (x, y) => {
+        const [dx, dy] = [x * renderDpr, y * renderDpr]
+        const rect = [...imageRects].reverse()
+            .find(([x0, y0, x1, y1]) => dx >= x0 && dx < x1 && dy >= y0 && dy < y1)
+        return rect ? () => renderRegion(page, renderScale, rect) : null
+    }
 
     // Clear text layer before re-rendering to prevent DOM accumulation
     const container = doc.querySelector('.textLayer')
@@ -515,6 +998,7 @@ const render = async (page, doc, zoom, pageColors) => {
     const fontScale = getFontScale(doc)
     if (fontScale !== 1) container.style.setProperty('--text-scale-factor',
         `calc(var(--total-scale-factor) * var(--min-font-size) / ${fontScale})`)
+    placeLineBreaks(container)
 
     // hide "offscreen" canvases appended to document when rendering text layer
     // https://github.com/mozilla/pdf.js/blob/642b9a5ae67ef642b9a8808fd9efd447e8c350e2/web/pdf_viewer.css#L51-L58
@@ -595,7 +1079,19 @@ const renderPage = async (page, getImageBlob) => {
         <div class="annotationLayer"></div>
     `
     const src = URL.createObjectURL(new Blob([data], { type: 'text/html' }))
-    const onZoom = ({ doc, scale, pageColors }) => render(page, doc, scale, pageColors)
+    const onZoom = ({ doc, scale, pageColors }) => {
+        if (!doc) return
+        // A duplicate render can be skipped while its first bitmap/text layer
+        // is still drawing. Its caller must await that work too before exposing
+        // the page or capturing it for a turn.
+        const previous = pendingPageRenders.get(doc)
+        const current = render(page, doc, scale, pageColors)
+        const ready = Promise.all([previous, current]).then(() => {})
+        pendingPageRenders.set(doc, ready)
+        return ready.finally(() => {
+            if (pendingPageRenders.get(doc) === ready) pendingPageRenders.delete(doc)
+        })
+    }
     return { src, data, onZoom }
 }
 
@@ -821,6 +1317,31 @@ export const makePDF = async file => {
     }
     book.getTOCFragment = doc => doc.documentElement
     book.getCover = async () => renderPage(await pdf.getPage(1), true)
+    // Render a page to a small JPEG for thumbnail previews, with its longer
+    // edge scaled to `maxSize` pixels.
+    book.getPageThumbnail = async (index, maxSize) => {
+        const page = await pdf.getPage(index + 1)
+        const { width, height } = page.getViewport({ scale: 1 })
+        const viewport = page.getViewport({ scale: maxSize / Math.max(width, height) })
+        const canvas = document.createElement('canvas')
+        canvas.width = Math.ceil(viewport.width)
+        canvas.height = Math.ceil(viewport.height)
+        try {
+            await page.render({ canvasContext: canvas.getContext('2d'), viewport }).promise
+        } catch (e) {
+            canvas.width = 0
+            canvas.height = 0
+            throw e
+        } finally {
+            // pdf.js shares page objects, so leave pages the reader holds alone
+            if (!pageCache.has(index)) page.cleanup()
+        }
+        return new Promise(resolve => canvas.toBlob(blob => {
+            canvas.width = 0
+            canvas.height = 0
+            resolve(blob)
+        }, 'image/jpeg', 0.8))
+    }
     book.destroy = () => {
         // Clean up all cached canvases and revoke blob URLs
         for (const [, entry] of cache) {

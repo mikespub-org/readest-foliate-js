@@ -2,6 +2,7 @@ import * as CFI from './epubcfi.js'
 import { TOCProgress, SectionProgress, PageProgress } from './progress.js'
 import { Overlayer } from './overlayer.js'
 import { textWalker } from './text-walker.js'
+import { CHUNK_ATTRIBUTE } from './section-chunks.js'
 
 const SEARCH_PREFIX = 'foliate-search:'
 
@@ -227,6 +228,7 @@ export class View extends HTMLElement {
     #pageProgress
     #cfiProgress
     #searchResults = new Map()
+    #overlayerListeners = new WeakMap()
     #cursorAutohider = new CursorAutohider(this, () =>
         this.hasAttribute('autohide-cursor'))
     isFixedLayout = false
@@ -234,9 +236,10 @@ export class View extends HTMLElement {
     history = new History()
     constructor() {
         super()
-        this.history.addEventListener('popstate', ({ detail }) => {
-            const resolved = this.resolveNavigation(detail.state)
-            this.renderer.goTo(resolved)
+        this.history.addEventListener('popstate', async ({ detail }) => {
+            // a book can resolve a target asynchronously (KF8's resolveHref)
+            const resolved = await this.resolveNavigation(detail.state)
+            this.renderer.goTo({ ...resolved, focus: true })
         })
     }
     async open(book) {
@@ -381,7 +384,7 @@ export class View extends HTMLElement {
                     }
                 }
                 Promise.resolve(this.#emit('link', { a, href: internalHref }, true))
-                    .then(x => x ? this.goTo(internalHref) : null)
+                    .then(x => x ? this.goTo(internalHref, { focus: true }) : null)
                     .catch(e => console.error(e))
             }
         })
@@ -391,7 +394,7 @@ export class View extends HTMLElement {
         if (value.startsWith(SEARCH_PREFIX)) {
             const cfi = value.replace(SEARCH_PREFIX, '')
             const { index, anchor } = await this.resolveNavigation(cfi)
-            const obj = this.#getOverlayer(index)
+            const obj = this.#getOverlayer(index, anchor)
             if (obj) {
                 const { overlayer, doc } = obj
                 if (remove) {
@@ -405,7 +408,7 @@ export class View extends HTMLElement {
         } else if (value.startsWith(NOTE_PREFIX)) {
             const cfi = value.replace(NOTE_PREFIX, '')
             const { index, anchor } = await this.resolveNavigation(cfi)
-            const obj = this.#getOverlayer(index)
+            const obj = this.#getOverlayer(index, anchor)
             if (obj) {
                 const { overlayer, doc } = obj
                 if (remove) {
@@ -421,7 +424,7 @@ export class View extends HTMLElement {
             return
         }
         const { index, anchor } = await this.resolveNavigation(value)
-        const obj = this.#getOverlayer(index)
+        const obj = this.#getOverlayer(index, anchor)
         if (obj) {
             const { overlayer, doc } = obj
             overlayer.remove(value)
@@ -439,18 +442,36 @@ export class View extends HTMLElement {
     deleteAnnotation(annotation) {
         return this.addAnnotation(annotation, true)
     }
-    #getOverlayer(index) {
-        return this.renderer.getContents()
-            .find(x => x.index === index && x.overlayer)
+    #getOverlayer(index, anchor) {
+        const candidates = this.renderer.getContents()
+            .filter(x => x.index === index && x.overlayer)
+        // A chunked section can have several chunks rendered at once; take the
+        // one holding the target rather than one of its placeholders
+        if (candidates.length > 1 && typeof anchor === 'function')
+            return candidates.find(({ doc }) => {
+                try {
+                    const target = anchor(doc)
+                    const node = target?.startContainer ?? target
+                    const el = node?.nodeType === 1 ? node : node?.parentElement
+                    return el && !el.closest(`[${CHUNK_ATTRIBUTE}]`)
+                } catch { return false }
+            }) ?? candidates[0]
+        return candidates[0]
     }
     #createOverlayer({ doc, index }) {
         const overlayer = new Overlayer(doc)
+        // A refreshed page gets a new overlayer: drop the old one's listeners,
+        // or a highlight deleted since still answers clicks.
+        this.#overlayerListeners.get(doc)?.abort()
+        const listeners = new AbortController()
+        this.#overlayerListeners.set(doc, listeners)
+        const { signal } = listeners
         doc.addEventListener('click', e => {
             const [value, range, rect] = overlayer.hitTest(e)
             if (value && !value.startsWith(SEARCH_PREFIX)) {
                 this.#emit('show-annotation', { value, index, range, rect })
             }
-        }, false)
+        }, { signal })
 
         let lastHitTestTime = 0
         const THROTTLE_MS = 200
@@ -467,7 +488,7 @@ export class View extends HTMLElement {
             } else {
                 doc.body.style.cursor = ''
             }
-        })
+        }, { signal })
 
         const list = this.#searchResults.get(index)
         if (list) for (const item of list) this.addAnnotation(item)
@@ -480,7 +501,7 @@ export class View extends HTMLElement {
         const resolved = await this.goTo(value)
         if (resolved) {
             const { index, anchor } = resolved
-            const { doc } =  this.#getOverlayer(index)
+            const { doc } =  this.#getOverlayer(index, anchor)
             const range = anchor(doc)
             this.#emit('show-annotation', { value, index, range })
         }
@@ -514,10 +535,14 @@ export class View extends HTMLElement {
             console.error(`Could not resolve target ${target}`)
         }
     }
-    async goTo(target) {
-        const resolved = this.resolveNavigation(target)
+    // `focus` moves focus to the destination: pass it for a navigation the
+    // user asked for (a TOC entry, a link), never for one that runs on its own
+    // (restoring the reading position, sync, read aloud).
+    async goTo(target, { focus = false } = {}) {
         try {
-            await this.renderer.goTo(resolved)
+            // a book can resolve a target asynchronously (KF8's resolveHref)
+            const resolved = await this.resolveNavigation(target)
+            await this.renderer.goTo(focus ? { ...resolved, focus } : resolved)
             this.history.pushState(target)
             return resolved
         } catch(e) {

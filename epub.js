@@ -140,6 +140,8 @@ const decodeURIPath = path => {
 }
 
 const resolveURL = (url, relativeTo) => {
+    // a link out of the book keeps its query, which only paths in the book drop
+    if (isExternal(url)) return url
     try {
         if (isExternal(relativeTo)) return new URL(url, relativeTo)
         // the base needs to be a valid URL, so set a base URL and then remove it
@@ -858,6 +860,9 @@ class Resources {
             .map(item => {
                 item.href = resolveHref(item.href)
                 item.properties = item.properties?.split(/\s/)
+                // media types are case-insensitive and may carry parameters;
+                // everything downstream compares the bare lowercase type
+                item.mediaType = item.mediaType?.split(';')[0].trim().toLowerCase()
                 return item
             })
         this.manifestById = new Map(this.manifest.map(item => [item.id, item]))
@@ -880,11 +885,14 @@ class Resources {
                 href: resolveHref(href),
             }))
 
+        const coverMeta = $$$(opf, 'meta')
+            .find(filterAttribute('name', 'cover'))
+            ?.getAttribute('content')
         this.cover = this.getItemByProperty('cover-image')
-            // EPUB 2 compat
-            ?? this.getItemByID($$$(opf, 'meta')
-                .find(filterAttribute('name', 'cover'))
-                ?.getAttribute('content'))
+            // EPUB 2 compat; some producers put the image's href in `content`
+            // instead of its manifest id
+            ?? this.getItemByID(coverMeta)
+            ?? (coverMeta ? this.getItemByHref(resolveHref(coverMeta)) : null)
             ?? this.manifest.find(item => item.id === 'cover'
                 && item.mediaType.startsWith('image'))
             ?? this.manifest.find(item => item.href.includes('cover')
@@ -928,6 +936,9 @@ class Loader {
     #cacheXHTMLContent = new Map()
     #children = new Map()
     #refCount = new Map()
+    // resources whose cached copy is the untransformed one made to break an
+    // import loop (a stylesheet that imports itself), not the real resource
+    #loopCopies = new Set()
     eventTarget = new EventTarget()
     constructor({ loadText, loadBlob, resources, entries }) {
         this.loadText = loadText
@@ -938,7 +949,7 @@ class Loader {
         // needed only when replacing in (X)HTML w/o parsing (see below)
         //.filter(({ mediaType }) => ![MIME.XHTML, MIME.HTML].includes(mediaType))
     }
-    async createURL(href, data, type, parent) {
+    async createURL(href, data, type, parent, loopCopy = false) {
         if (!data) return ''
         const detail = { data, type }
         Object.defineProperty(detail, 'name', { value: href }) // readonly
@@ -946,6 +957,16 @@ class Loader {
         this.eventTarget.dispatchEvent(event)
         const newData = await event.detail.data
         const newType = await event.detail.type
+        // Another load of the same resource finished first: two sections
+        // that link one stylesheet, loaded at once. Keep that copy and count
+        // this parent on it. A second entry would set the count back to 1,
+        // and unloading either section would then revoke the stylesheet the
+        // other still shows. A copy that only broke an import loop is
+        // replaced, as before.
+        if (this.#cache.has(href) && !this.#loopCopies.has(href))
+            return this.ref(href, parent)
+        if (loopCopy) this.#loopCopies.add(href)
+        else this.#loopCopies.delete(href)
         const url = URL.createObjectURL(new Blob([newData], { type: newType }))
         this.#cache.set(href, url)
         this.#refCount.set(href, 1)
@@ -993,6 +1014,7 @@ class Loader {
             this.#cache.delete(href)
             this.#cacheXHTMLContent.delete(url)
             this.#refCount.delete(href)
+            this.#loopCopies.delete(href)
             // unref children
             const childList = this.#children.get(href)
             if (childList) while (childList.length) this.unref(childList.pop())
@@ -1022,7 +1044,7 @@ class Loader {
         if (shouldReplace) return this.loadReplaced(item, parents)
         // NOTE: this can be replaced with `Promise.try()`
         const tryLoadBlob = Promise.resolve().then(() => this.loadBlob(href))
-        return this.createURL(href, tryLoadBlob, mediaType, parent)
+        return this.createURL(href, tryLoadBlob, mediaType, parent, parents.includes(href))
     }
     async loadItemXHTMLContent(item, parents = []) {
         // Callers read the source of a section they have just loaded (the
@@ -1224,7 +1246,8 @@ const getPageSpread = properties => {
             return 'left'
         if (p === 'page-spread-right' || p === 'rendition:page-spread-right')
             return 'right'
-        if (p === 'rendition:page-spread-center') return 'center'
+        if (p === 'page-spread-center' || p === 'rendition:page-spread-center')
+            return 'center'
     }
 }
 
@@ -1277,6 +1300,15 @@ export class EPUB {
             throw new Error(`XML parsing error: ${uri}
 ${doc.querySelector('parsererror').innerText}`)
         return doc
+    }
+    // for optional files: one that fails to parse is skipped, not fatal
+    async #loadOptionalXML(uri) {
+        try {
+            return await this.#loadXML(uri)
+        } catch (e) {
+            console.warn(e)
+            return null
+        }
     }
     async init() {
         const $container = await this.#loadXML('META-INF/container.xml')
@@ -1371,8 +1403,8 @@ ${doc.querySelector('parsererror').innerText}`)
         this.media = media
         this.dir = this.resources.pageProgressionDirection
         const displayOptions = getDisplayOptions(
-            await this.#loadXML('META-INF/com.apple.ibooks.display-options.xml')
-            ?? await this.#loadXML('META-INF/com.kobobooks.display-options.xml'))
+            await this.#loadOptionalXML('META-INF/com.apple.ibooks.display-options.xml')
+            ?? await this.#loadOptionalXML('META-INF/com.kobobooks.display-options.xml'))
         if (displayOptions) {
             if (displayOptions.fixedLayout === 'true')
                 this.rendition.layout ??= 'pre-paginated'
@@ -1380,10 +1412,19 @@ ${doc.querySelector('parsererror').innerText}`)
                 .find(section => section.linear !== 'no').pageSpread ??=
                     this.dir === 'rtl' ? 'left' : 'right'
         }
+        // A reflowable book's cover page has a spread to itself, centred, as a
+        // printed cover does, unless its spine item places it (readest#6676)
+        const first = this.sections.find(section => section.linear !== 'no')
+        const coverHref = [...this.landmarks ?? [], ...this.resources.guide ?? []]
+            .find(item => item.type?.includes('cover'))?.href?.split('#')[0]
+        if (this.rendition?.layout !== 'pre-paginated' && first && !first.pageSpread
+            && (first.id === coverHref || /cover/i.test(first.id.split('/').pop())))
+            first.pageSpread = 'center'
         return this
     }
     async loadDocument(item) {
-        const str = await this.loadText(item.href)
+        // a spine item missing from the archive loads as an empty document
+        const str = await this.loadText(item.href) ?? ''
         return parseContentDocument(this.parser, str, item.mediaType).doc
     }
     getMediaOverlay() {

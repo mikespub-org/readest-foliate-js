@@ -13,6 +13,41 @@ const pageOf = (root, { left, top, right, bottom }) => {
     return { left: x, top: y, right: x + root.width, bottom: y + root.height }
 }
 
+// An OCR text layer (scanned PDFs) boxes every word on its own, each a little
+// off its neighbours, so a highlight drew a box per word, with gaps and
+// stepped edges between them (readest/readest#6578). Fold consecutive rects
+// of a line into one strip: a rect joins the line when it overlaps it across
+// the line and sits close along it. A comma or a note number joins however
+// small it is; a rect over twice the line's size, like a tall inline image,
+// starts its own, and so does the far cell of a table row.
+const mergeLineRects = (rects, vertical) => {
+    const [start, end, crossStart, crossEnd] = vertical
+        ? ['top', 'bottom', 'left', 'right'] : ['left', 'right', 'top', 'bottom']
+    const size = r => Math.max(r[crossEnd] - r[crossStart], 1)
+    const merged = []
+    for (const rect of rects) {
+        const line = merged[merged.length - 1]
+        let sameLine = false
+        if (line && line.page?.left === rect.page?.left && line.page?.top === rect.page?.top) {
+            const big = Math.max(size(line), size(rect))
+            const gap = Math.max(line[start], rect[start]) - Math.min(line[end], rect[end])
+            sameLine = size(rect) < 2 * size(line) && gap > -big && gap < 2 * big
+                && Math.min(line[crossEnd], rect[crossEnd]) > Math.max(line[crossStart], rect[crossStart])
+        }
+        if (!sameLine) {
+            merged.push({ ...rect })
+            continue
+        }
+        line.left = Math.min(line.left, rect.left)
+        line.top = Math.min(line.top, rect.top)
+        line.right = Math.max(line.right, rect.right)
+        line.bottom = Math.max(line.bottom, rect.bottom)
+        line.width = line.right - line.left
+        line.height = line.bottom - line.top
+    }
+    return merged
+}
+
 export class Overlayer {
     #svg = createSVGElement('svg')
     #map = new Map()
@@ -93,9 +128,18 @@ export class Overlayer {
         if (ancestor.nodeType !== Node.ELEMENT_NODE
             && ancestor.nodeType !== Node.DOCUMENT_NODE) return [range]
         const doc = ancestor.ownerDocument ?? ancestor
+        // Comparing a node with the range costs as much as the node's index
+        // among its siblings, so walk only from the range's start to the first
+        // node past its end, not over every child of the common ancestor: in a
+        // flat document (a single-file book) that ancestor is <body>.
+        let past = false
         const walker = doc.createTreeWalker(ancestor,
             NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT, {
                 acceptNode: node => {
+                    if (range.comparePoint(node, 0) > 0) {
+                        past = true
+                        return NodeFilter.FILTER_ACCEPT
+                    }
                     if (!range.intersectsNode(node)) return NodeFilter.FILTER_REJECT
                     // Ruby annotations sit on their own line above (or beside)
                     // the base, so their rects would draw a second detached box
@@ -110,8 +154,18 @@ export class Overlayer {
                         ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP
                 },
             })
+        const { startContainer, startOffset } = range
+        const start = startContainer.nodeType === Node.TEXT_NODE
+            || startContainer.nodeType === Node.CDATA_SECTION_NODE
+            ? startContainer : startContainer.childNodes[startOffset]
+        if (start && start !== ancestor && ancestor.contains(start)) {
+            // the node right before `start`, so that `start` comes next
+            let before = start.previousSibling
+            if (before) while (before.lastChild) before = before.lastChild
+            walker.currentNode = before ?? start.parentNode
+        }
         const splitRanges = []
-        for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+        for (let node = walker.nextNode(); node && !past; node = walker.nextNode()) {
             const subRange = doc.createRange()
             if (node.nodeType === Node.TEXT_NODE) {
                 subRange.selectNodeContents(node)
@@ -121,6 +175,13 @@ export class Overlayer {
                 if (subRange.compareBoundaryPoints(Range.END_TO_END, range) > 0) {
                     subRange.setEnd(range.endContainer, range.endOffset)
                 }
+                // A range can start at the very end of a text node or end at
+                // the very start of one, as a selection that starts at an
+                // inline element does in Chromium. That piece holds no text,
+                // yet its zero-width rect sat at the previous text's end, so a
+                // note bubble, drawn at the first rect, landed on the previous
+                // note's bubble (readest/readest#7800).
+                if (subRange.collapsed) continue
             } else subRange.selectNode(node)
             splitRanges.push(subRange)
         }
@@ -131,14 +192,34 @@ export class Overlayer {
         const root = this.#doc.documentElement.getBoundingClientRect()
         const rects = []
         for (const subRange of this.#splitRange(range)) {
-            for (const rect of subRange.getClientRects()) {
+            // A PDF text layer (pdf.js) sets each run of text in a transparent
+            // span as tall as the PDF's glyphs, in whatever font the system
+            // gives its generic family. A text rect is as tall as that font's
+            // ascent plus descent: 1.1 em with Roboto or Liberation Sans, but
+            // 1.45 em with Noto Sans CJK, the fallback on a Chinese-locale
+            // Linux without them, so highlights ran into the lines above and
+            // below (readest/readest#7853). Keep each rect to its span's box.
+            // pdf.js sets `data-main-rotation` on every text layer it renders,
+            // so a book's own `textLayer` class is left alone.
+            const { startContainer } = subRange
+            const box = startContainer.nodeType === Node.TEXT_NODE
+                ? startContainer.parentElement
+                    ?.closest('.textLayer[data-main-rotation] span')?.getBoundingClientRect()
+                : null
+            for (const textRect of subRange.getClientRects()) {
+                const rect = box ? {
+                    left: Math.max(textRect.left, box.left),
+                    top: Math.max(textRect.top, box.top),
+                    right: Math.min(textRect.right, box.right),
+                    bottom: Math.min(textRect.bottom, box.bottom),
+                } : textRect
                 const scaled = {
                     left: rect.left * zoom,
                     top: rect.top * zoom,
                     right: rect.right * zoom,
                     bottom: rect.bottom * zoom,
-                    width: rect.width * zoom,
-                    height: rect.height * zoom,
+                    width: (rect.right - rect.left) * zoom,
+                    height: (rect.bottom - rect.top) * zoom,
                 }
                 scaled.page = pageOf(root, scaled)
                 rects.push(scaled)
@@ -263,6 +344,30 @@ export class Overlayer {
         }
         return g
     }
+    // A dashed line along the same edge as `underline`. The stroke is set as a
+    // style, not an attribute, so `color` may be a CSS variable.
+    static dashedUnderline(rects, options = {}) {
+        const { color = 'red', width: strokeWidth = 1, padding = 0, writingMode,
+            opacity = 1, dash = [strokeWidth * 2, strokeWidth * 2] } = options
+        const g = createSVGElement('g')
+        g.style.stroke = color
+        g.setAttribute('stroke-opacity', opacity)
+        g.setAttribute('stroke-width', strokeWidth)
+        g.setAttribute('stroke-dasharray', dash.join(' '))
+        const vertical = writingMode === 'vertical-rl' || writingMode === 'vertical-lr'
+        for (const { left, right, top, bottom } of rects) {
+            const el = createSVGElement('line')
+            const [x1, y1, x2, y2] = vertical
+                ? [right + padding, top, right + padding, bottom]
+                : [left, bottom + padding, right, bottom + padding]
+            el.setAttribute('x1', x1)
+            el.setAttribute('y1', y1)
+            el.setAttribute('x2', x2)
+            el.setAttribute('y2', y2)
+            g.append(el)
+        }
+        return g
+    }
     static highlight(rects, options = {}) {
         const {
             color = 'red',
@@ -277,9 +382,10 @@ export class Overlayer {
         g.style.opacity = 'var(--overlayer-highlight-opacity, .3)'
         g.style.mixBlendMode = 'var(--overlayer-highlight-blend-mode, normal)'
 
-        for (const [index, { left, top, height, width, page }] of rects.entries()) {
+        const lines = mergeLineRects(rects, vertical)
+        for (const [index, { left, top, height, width, page }] of lines.entries()) {
             const isFirst = index === 0
-            const isLast = index === rects.length - 1
+            const isLast = index === lines.length - 1
 
             let x, y, w, h
 
